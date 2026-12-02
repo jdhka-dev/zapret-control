@@ -1,0 +1,25 @@
+# Zapret Control
+
+Лёгкий и современный GUI-менеджер на **Rust (`eframe/egui` + `tray-icon`)** для управления [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) на Windows.
+
+## Возможности
+- **Мгновенное включение / выключение** `winws.exe` с главной вкладки и из системного трея.
+- **Выбор стратегии** прямо на главной вкладке или в таблице всех `general*.bat`.
+- **⚡ Скан самых быстрых путей**: автоматический перебор всех `general*.bat`, замер пинга до Discord и YouTube и автоприменение самой быстрой рабочей стратегии.
+- **📡 Быстрая проверка серверов**: детальный пинг до Discord, Discord Gateway/CDN, YouTube и Cloudflare.
+- **Game Filter** (`disabled` / `all` / `tcp` / `udp`) и **IPSet** (`loaded` / `none` / `any` + обновление списка с GitHub).
+- **Системный трей** (индикатор статуса, быстрый вкл/выкл, скан, сворачивание при закрытии) и **автозапуск с Windows** (через Планировщик задач с повышенными правами).
+
+## Установка и запуск
+1. Скачайте последний релиз [zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube/releases) и распакуйте его в папку `zapret/` рядом с `zapret-control.exe` (или укажите путь в **Настройках**).
+2. Запустите `zapret-control.exe` (приложение автоматически запросит права администратора для работы `WinDivert`).
+
+## Сборка из исходников (Rust)
+```powershell
+cd zapret-ui
+cargo build --release
+```
+Готовый бинарник появится в `zapret-ui\target\release\zapret-control.exe`.
+
+## Лицензия
+Проект распространяется под лицензией [MIT](LICENSE). Сторонние компоненты указаны в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Политика безопасности — в [SECURITY.md](SECURITY.md).
