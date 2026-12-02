@@ -82,10 +82,12 @@ pub struct CachedScanResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub zapret_dir: String,
     pub last_strategy: String,
     pub minimize_to_tray: bool,
+    pub auto_start_zapret: bool,
     pub scan_results: HashMap<String, CachedScanResult>,
 }
 
@@ -95,6 +97,7 @@ impl Default for AppConfig {
             zapret_dir: String::new(),
             last_strategy: "general.bat".to_string(),
             minimize_to_tray: true,
+            auto_start_zapret: false,
             scan_results: HashMap::new(),
         }
     }
@@ -458,6 +461,21 @@ pub fn stop_zapret() -> Result<String, String> {
         .stderr(Stdio::null())
         .status();
 
+    // Force-kill winws.exe / winws2.exe via taskkill first (most reliable on Windows)
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/IM", "winws.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/IM", "winws2.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    // Fallback via sysinfo
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::All, true);
     for proc in sys.processes().values() {
@@ -468,9 +486,20 @@ pub fn stop_zapret() -> Result<String, String> {
     }
 
     let start_wait = Instant::now();
-    while is_winws_running() && start_wait.elapsed() < Duration::from_millis(1500) {
+    while is_winws_running() && start_wait.elapsed() < Duration::from_millis(2000) {
         std::thread::sleep(Duration::from_millis(100));
     }
+
+    // Unload WinDivert kernel driver so filtering stops completely
+    for drv in ["WinDivert", "WinDivert14"] {
+        let _ = Command::new("sc")
+            .args(["stop", drv])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
     if is_winws_running() {
         Err("Не удалось остановить winws.exe (нужны права администратора)".to_string())
     } else {

@@ -202,6 +202,11 @@ impl ZapretApp {
         if let Some(ref dir) = app.zapret_dir {
             app.log(format!("Найдена папка zapret: {}", dir.display()));
             app.reload_strategies();
+            if app.config.auto_start_zapret && !app.running {
+                let strat = app.active_strategy.clone();
+                app.log(format!("Автозапуск Запрета ({strat})..."));
+                app.apply_strategy(&strat);
+            }
         } else {
             app.log("⚠ Папка zapret не найдена — автоматически скачиваю последний релиз с GitHub...");
             app.start_download_zapret();
@@ -510,6 +515,10 @@ impl ZapretApp {
                     self.zapret_dir = Some(dir.clone());
                     self.reload_strategies();
                     self.log(format!("✅ zapret скачан и распакован: {}", dir.display()));
+                    if self.config.auto_start_zapret && !self.running {
+                        let strat = self.active_strategy.clone();
+                        self.apply_strategy(&strat);
+                    }
                     ctx.request_repaint();
                 }
                 Ok(Err(err)) => {
@@ -1029,7 +1038,7 @@ impl ZapretApp {
         Self::card_frame().show(ui, |ui| {
             ui.label(RichText::new("Поведение приложения").size(15.0).strong());
             ui.add_space(6.0);
-            if ui.checkbox(&mut self.autostart, "Автозапуск вместе с Windows").changed() {
+            if ui.checkbox(&mut self.autostart, "Автозапуск программы с Windows").changed() {
                 match set_autostart(self.autostart) {
                     Ok(msg) => self.log(msg),
                     Err(err) => {
@@ -1037,6 +1046,15 @@ impl ZapretApp {
                         self.autostart = is_autostart_enabled();
                     }
                 }
+            }
+            if ui
+                .checkbox(
+                    &mut self.config.auto_start_zapret,
+                    "Автоматически включать Запрет при запуске",
+                )
+                .changed()
+            {
+                self.config.save();
             }
             if ui
                 .checkbox(&mut self.config.minimize_to_tray, "Сворачивать в трей при закрытии")
