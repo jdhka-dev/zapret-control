@@ -14,6 +14,10 @@
 1. Скачайте последний релиз [zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube/releases) и распакуйте его в папку `zapret/` рядом с `zapret-control.exe` (или укажите путь в **Настройках**).
 2. Запустите `zapret-control.exe` (приложение автоматически запросит права администратора для работы `WinDivert`).
 
+## Структура проекта
+- `zapret-ui/` — основное приложение на Rust (`eframe/egui` + `tray-icon`)
+- `legacy-python/` — ранний прототип на Python (`PyQt5`)
+
 ## Сборка из исходников (Rust)
 ```powershell
 cd zapret-ui
