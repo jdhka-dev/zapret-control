@@ -16,6 +16,8 @@ const CONFIG_FILENAME: &str = "zapret_gui_config.json";
 const TASK_NAME: &str = "ZapretControlRust";
 const IPSET_UPDATE_URL: &str =
     "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/ipset-service.txt";
+const ZAPRET_RELEASE_API: &str =
+    "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/latest";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameFilterMode {
@@ -796,4 +798,55 @@ pub fn set_autostart(enabled: bool) -> Result<String, String> {
             .status();
         Ok("Автозапуск отключён".to_string())
     }
+}
+
+pub fn download_latest_zapret() -> Result<PathBuf, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .user_agent("zapret-control/1.0")
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let release_text = client
+        .get(ZAPRET_RELEASE_API)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.text())
+        .map_err(|e| format!("Ошибка запроса релиза GitHub: {e}"))?;
+    let release: serde_json::Value = serde_json::from_str(&release_text)
+        .map_err(|e| format!("Ошибка разбора ответа GitHub: {e}"))?;
+
+    let assets = release["assets"]
+        .as_array()
+        .ok_or_else(|| "Не найдены файлы в релизе GitHub".to_string())?;
+    let zip_url = assets
+        .iter()
+        .find_map(|a| {
+            let name = a["name"].as_str()?;
+            if name.ends_with(".zip") {
+                a["browser_download_url"].as_str().map(|s| s.to_string())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| "Не найден .zip архив в последнем релизе".to_string())?;
+
+    let bytes = client
+        .get(&zip_url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.bytes())
+        .map_err(|e| format!("Ошибка скачивания архива: {e}"))?;
+
+    let target_root = get_app_base_dir().join("zapret");
+    fs::create_dir_all(&target_root).map_err(|e| format!("Не удалось создать папку: {e}"))?;
+
+    let reader = std::io::Cursor::new(bytes);
+    let mut archive = zip::ZipArchive::new(reader).map_err(|e| format!("Ошибка чтения ZIP: {e}"))?;
+    archive
+        .extract(&target_root)
+        .map_err(|e| format!("Ошибка распаковки ZIP: {e}"))?;
+
+    find_zapret_dir(None)
+        .ok_or_else(|| "Архив распакован, но bin\\winws.exe не найден".to_string())
 }

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use backend::{
-    benchmark_detailed, find_zapret_dir, get_game_filter, get_ipset_mode,
+    benchmark_detailed, download_latest_zapret, find_zapret_dir, get_game_filter, get_ipset_mode,
     is_autostart_enabled, is_winws_running, list_strategies, load_quick_check_targets,
     scan_all_strategies, set_autostart, set_game_filter, set_ipset_mode, start_zapret,
     stop_zapret, update_ipset_list, AppConfig, CachedScanResult, GameFilterMode, IpsetMode,
@@ -87,6 +87,10 @@ struct ZapretApp {
     ping_rx: Option<Receiver<Vec<(String, Option<f64>)>>>,
     last_ping_summary: String,
     last_ping_details: Vec<(String, Option<f64>)>,
+
+    // Zapret downloader
+    is_downloading: bool,
+    download_rx: Option<Receiver<Result<PathBuf, String>>>,
 
     // Settings state
     game_filter: GameFilterMode,
@@ -179,6 +183,8 @@ impl ZapretApp {
             ping_rx: None,
             last_ping_summary: "Ещё не проверялся".to_string(),
             last_ping_details: Vec::new(),
+            is_downloading: false,
+            download_rx: None,
             game_filter,
             gf_tcp,
             gf_udp,
@@ -195,10 +201,11 @@ impl ZapretApp {
 
         if let Some(ref dir) = app.zapret_dir {
             app.log(format!("Найдена папка zapret: {}", dir.display()));
+            app.reload_strategies();
         } else {
-            app.log("⚠ Папка zapret не найдена! Укажите её в «Настройки».");
+            app.log("⚠ Папка zapret не найдена — автоматически скачиваю последний релиз с GitHub...");
+            app.start_download_zapret();
         }
-        app.reload_strategies();
         app
     }
 
@@ -358,6 +365,20 @@ impl ZapretApp {
         });
     }
 
+    fn start_download_zapret(&mut self) {
+        if self.is_downloading || self.is_scanning {
+            return;
+        }
+        self.is_downloading = true;
+        let (tx, rx) = channel();
+        self.download_rx = Some(rx);
+        self.log("⬇ Скачиваю последний релиз zapret-discord-youtube с GitHub...");
+        std::thread::spawn(move || {
+            let res = download_latest_zapret();
+            let _ = tx.send(res);
+        });
+    }
+
     fn poll_background(&mut self, ctx: &egui::Context) {
         // Poll scan events
         let scan_events: Vec<ScanEvent> = self
@@ -472,6 +493,34 @@ impl ZapretApp {
                     self.is_pinging = false;
                     self.ping_rx = None;
                     self.log("❌ Ошибка потока проверки серверов");
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Poll zapret download
+        if let Some(ref rx) = self.download_rx {
+            match rx.try_recv() {
+                Ok(Ok(dir)) => {
+                    self.is_downloading = false;
+                    self.download_rx = None;
+                    self.config.zapret_dir = dir.display().to_string();
+                    self.config.save();
+                    self.zapret_dir = Some(dir.clone());
+                    self.reload_strategies();
+                    self.log(format!("✅ zapret скачан и распакован: {}", dir.display()));
+                    ctx.request_repaint();
+                }
+                Ok(Err(err)) => {
+                    self.is_downloading = false;
+                    self.download_rx = None;
+                    self.log(format!("❌ {err}"));
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.is_downloading = false;
+                    self.download_rx = None;
                     ctx.request_repaint();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -945,6 +994,14 @@ impl ZapretApp {
                             self.log("❌ В выбранной папке нет bin\\winws.exe");
                         }
                     }
+                }
+                let dl_btn = egui::Button::new(if self.is_downloading {
+                    "⬇ Скачивание..."
+                } else {
+                    "⬇ Скачать / Обновить zapret с GitHub"
+                });
+                if ui.add_enabled(!self.is_downloading && !self.is_scanning, dl_btn).clicked() {
+                    self.start_download_zapret();
                 }
             });
         });
