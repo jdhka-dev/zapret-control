@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use backend::{
-    benchmark_current_connection, find_zapret_dir, get_game_filter, get_ipset_mode,
-    is_autostart_enabled, is_winws_running, list_strategies, load_scan_targets,
+    benchmark_detailed, find_zapret_dir, get_game_filter, get_ipset_mode,
+    is_autostart_enabled, is_winws_running, list_strategies, load_quick_check_targets,
     scan_all_strategies, set_autostart, set_game_filter, set_ipset_mode, start_zapret,
     stop_zapret, update_ipset_list, AppConfig, CachedScanResult, GameFilterMode, IpsetMode,
     ScanEvent, StrategyResult, StrategyStatus,
@@ -84,8 +84,9 @@ struct ZapretApp {
 
     // Quick Ping
     is_pinging: bool,
-    ping_rx: Option<Receiver<(usize, usize, Option<f64>)>>,
+    ping_rx: Option<Receiver<Vec<(String, Option<f64>)>>>,
     last_ping_summary: String,
+    last_ping_details: Vec<(String, Option<f64>)>,
 
     // Settings state
     game_filter: GameFilterMode,
@@ -177,6 +178,7 @@ impl ZapretApp {
             is_pinging: false,
             ping_rx: None,
             last_ping_summary: "Ещё не проверялся".to_string(),
+            last_ping_details: Vec::new(),
             game_filter,
             gf_tcp,
             gf_udp,
@@ -347,11 +349,11 @@ impl ZapretApp {
             return;
         }
         self.is_pinging = true;
-        let targets = load_scan_targets(self.zapret_dir.as_deref());
+        let targets = load_quick_check_targets();
         let (tx, rx) = channel();
         self.ping_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = benchmark_current_connection(&targets);
+            let res = benchmark_detailed(&targets);
             let _ = tx.send(res);
         });
     }
@@ -437,15 +439,42 @@ impl ZapretApp {
 
         // Poll quick ping
         if let Some(ref rx) = self.ping_rx {
-            if let Ok((passed, total, avg_ms)) = rx.try_recv() {
-                self.is_pinging = false;
-                self.ping_rx = None;
-                let ping_str = avg_ms
-                    .map(|m| format!("{m:.0} ms"))
-                    .unwrap_or_else(|| "нет ответа".into());
-                self.last_ping_summary = format!("{passed}/{total} серверов • {ping_str}");
-                self.log(format!("Пинг: {}", self.last_ping_summary));
-                ctx.request_repaint();
+            match rx.try_recv() {
+                Ok(details) => {
+                    self.is_pinging = false;
+                    self.ping_rx = None;
+                    let total = details.len();
+                    let vals: Vec<f64> = details.iter().filter_map(|(_, ms)| *ms).collect();
+                    let passed = vals.len();
+                    let ping_str = if passed > 0 {
+                        let avg = vals.iter().sum::<f64>() / passed as f64;
+                        format!("{avg:.0} ms")
+                    } else {
+                        "нет ответа".into()
+                    };
+                    self.last_ping_summary = format!("{passed}/{total} серверов • {ping_str}");
+                    self.last_ping_details = details.clone();
+                    let breakdown: Vec<String> = details
+                        .iter()
+                        .map(|(name, ms)| match ms {
+                            Some(v) => format!("{name}: {v:.0}ms"),
+                            None => format!("{name}: ✗"),
+                        })
+                        .collect();
+                    self.log(format!(
+                        "Пинг ({}): {}",
+                        self.last_ping_summary,
+                        breakdown.join(", ")
+                    ));
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.is_pinging = false;
+                    self.ping_rx = None;
+                    self.log("❌ Ошибка потока проверки серверов");
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -579,12 +608,55 @@ impl ZapretApp {
                         "Обход DPI выключен"
                     };
                     ui.label(RichText::new(title).size(20.0).strong());
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!("Стратегия: {}", self.active_strategy))
-                            .size(13.0)
-                            .color(Color32::from_rgb(148, 163, 184)),
-                    );
+                    ui.add_space(6.0);
+
+                    let mut selected_strategy: Option<String> = None;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Стратегия:")
+                                .size(13.0)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                        let mut current_label = self.active_strategy.clone();
+                        if let Some(item) = self.strategies.iter().find(|s| s.name == self.active_strategy) {
+                            if let Some(ms) = item.avg_ping_ms {
+                                current_label = format!("{} ({ms:.0} ms)", item.name);
+                            }
+                        }
+                        ui.add_enabled_ui(!self.is_scanning, |ui| {
+                            egui::ComboBox::from_id_salt("dashboard_strategy_select")
+                                .selected_text(current_label)
+                                .width(260.0)
+                                .show_ui(ui, |ui| {
+                                    for item in &self.strategies {
+                                        let label = match item.avg_ping_ms {
+                                            Some(ms) if item.passed > 0 => {
+                                                format!("{}  •  {}/{} ({ms:.0} ms)", item.name, item.passed, item.total)
+                                            }
+                                            _ => item.name.clone(),
+                                        };
+                                        if ui
+                                            .selectable_label(self.active_strategy == item.name, label)
+                                            .clicked()
+                                        {
+                                            selected_strategy = Some(item.name.clone());
+                                        }
+                                    }
+                                });
+                        });
+                    });
+
+                    if let Some(chosen) = selected_strategy {
+                        self.active_strategy = chosen.clone();
+                        self.config.last_strategy = chosen.clone();
+                        self.config.save();
+                        self.log(format!("Выбрана стратегия: {chosen}"));
+                        if self.running {
+                            self.apply_strategy(&chosen);
+                        }
+                    }
+
+                    ui.add_space(2.0);
                     ui.label(
                         RichText::new(format!("Последний пинг: {}", self.last_ping_summary))
                             .size(12.5)
@@ -662,6 +734,25 @@ impl ZapretApp {
                 .min_size(Vec2::new(ui.available_width(), 38.0));
                 if ui.add_enabled(!self.is_pinging && !self.is_scanning, ping_btn).clicked() {
                     self.start_quick_ping();
+                }
+
+                if !self.last_ping_details.is_empty() {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (name, ms) in &self.last_ping_details {
+                            let (txt, col) = match ms {
+                                Some(v) => (
+                                    format!("✓ {name}: {v:.0} ms"),
+                                    Color32::from_rgb(16, 185, 129),
+                                ),
+                                None => (
+                                    format!("✗ {name}"),
+                                    Color32::from_rgb(239, 68, 68),
+                                ),
+                            };
+                            ui.label(RichText::new(txt).size(11.5).color(col));
+                        }
+                    });
                 }
             });
         });

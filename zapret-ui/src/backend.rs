@@ -502,15 +502,19 @@ pub fn start_zapret(zapret_dir: &Path, strategy_name: &str) -> Result<(Child, St
     }
 
     let err_log_path = std::env::temp_dir().join("zapret_winws_err.log");
-    let stderr_cfg = fs::File::create(&err_log_path)
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
+    let (stdout_cfg, stderr_cfg) = match fs::File::create(&err_log_path) {
+        Ok(f) => {
+            let f2 = f.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null());
+            (Stdio::from(f), f2)
+        }
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
 
     let mut child = Command::new(&exe_path)
         .args(&args)
         .current_dir(zapret_dir.join("bin"))
         .creation_flags(CREATE_NO_WINDOW)
-        .stdout(Stdio::null())
+        .stdout(stdout_cfg)
         .stderr(stderr_cfg)
         .spawn()
         .map_err(|e| format!("Ошибка запуска {}: {e}", chosen_name))?;
@@ -578,10 +582,21 @@ pub fn load_scan_targets(zapret_dir: Option<&Path>) -> Vec<ScanTarget> {
     if list.is_empty() { defaults } else { list }
 }
 
-pub fn benchmark_current_connection(targets: &[ScanTarget]) -> (usize, usize, Option<f64>) {
+pub fn load_quick_check_targets() -> Vec<ScanTarget> {
+    vec![
+        ScanTarget { name: "Discord".into(), url: "https://discord.com".into(), group: "discord" },
+        ScanTarget { name: "Discord Gateway".into(), url: "https://gateway.discord.gg".into(), group: "discord" },
+        ScanTarget { name: "Discord CDN".into(), url: "https://cdn.discordapp.com".into(), group: "discord" },
+        ScanTarget { name: "YouTube".into(), url: "https://www.youtube.com".into(), group: "youtube" },
+        ScanTarget { name: "YouTube Media".into(), url: "https://i.ytimg.com".into(), group: "youtube" },
+        ScanTarget { name: "Cloudflare".into(), url: "https://www.cloudflare.com".into(), group: "cloudflare" },
+    ]
+}
+
+pub fn benchmark_detailed(targets: &[ScanTarget]) -> Vec<(String, Option<f64>)> {
     let total = targets.len();
     if total == 0 {
-        return (0, 0, None);
+        return Vec::new();
     }
 
     let client = reqwest::blocking::Client::builder()
@@ -596,29 +611,43 @@ pub fn benchmark_current_connection(targets: &[ScanTarget]) -> (usize, usize, Op
         .ok();
 
     let Some(client) = client else {
-        return (0, total, None);
+        return targets.iter().map(|t| (t.name.clone(), None)).collect();
     };
 
-    let latencies: std::sync::Mutex<Vec<f64>> = std::sync::Mutex::new(Vec::new());
+    let results: std::sync::Mutex<Vec<(usize, String, Option<f64>)>> =
+        std::sync::Mutex::new(Vec::with_capacity(total));
+
     std::thread::scope(|s| {
-        for t in targets {
+        for (idx, t) in targets.iter().enumerate() {
             let client = &client;
-            let latencies = &latencies;
+            let results = &results;
             s.spawn(move || {
                 let start = Instant::now();
-                if let Ok(resp) = client.get(&t.url).send() {
-                    if resp.status().as_u16() < 500 {
-                        let ms = start.elapsed().as_secs_f64() * 1000.0;
-                        if let Ok(mut guard) = latencies.lock() {
-                            guard.push(ms);
-                        }
+                let ms = match client.get(&t.url).send() {
+                    Ok(resp) if resp.status().as_u16() < 500 => {
+                        Some(start.elapsed().as_secs_f64() * 1000.0)
                     }
+                    _ => None,
+                };
+                if let Ok(mut guard) = results.lock() {
+                    guard.push((idx, t.name.clone(), ms));
                 }
             });
         }
     });
 
-    let vals = latencies.into_inner().unwrap_or_default();
+    let mut out = results.into_inner().unwrap_or_default();
+    out.sort_by_key(|(idx, _, _)| *idx);
+    out.into_iter().map(|(_, name, ms)| (name, ms)).collect()
+}
+
+pub fn benchmark_current_connection(targets: &[ScanTarget]) -> (usize, usize, Option<f64>) {
+    let total = targets.len();
+    if total == 0 {
+        return (0, 0, None);
+    }
+    let detailed = benchmark_detailed(targets);
+    let vals: Vec<f64> = detailed.into_iter().filter_map(|(_, ms)| ms).collect();
     let passed = vals.len();
     let avg = if passed > 0 {
         Some(vals.iter().sum::<f64>() / passed as f64)
