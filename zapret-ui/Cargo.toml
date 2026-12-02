@@ -1,0 +1,18 @@
+[package]
+name = "zapret-control"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+eframe = { version = "0.29", default-features = true }
+egui = "0.29"
+tray-icon = "0.19"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sysinfo = "0.32"
+rfd = "0.15"
+chrono = "0.4"
+
+[build-dependencies]
+embed-manifest = "1.4"
