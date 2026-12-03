@@ -1,6 +1,8 @@
 # Rust build artifacts
 zapret-ui/target/
 zapret-ui/Cargo.lock
+zapret-installer/target/
+zapret-installer/Cargo.lock
 
 # Compiled binaries & installers
 *.exe

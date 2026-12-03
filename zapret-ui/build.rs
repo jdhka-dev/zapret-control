@@ -5,6 +5,7 @@ fn main() {
         res.set("FileDescription", "Zapret Control - DPI Bypass GUI");
         res.set("LegalCopyright", "Copyright (c) 2026 jdhka-dev (MIT)");
         res.set("OriginalFilename", "zapret-control.exe");
+        res.set_icon("assets/zapret.ico");
         if std::env::var("PROFILE").as_deref() == Ok("release") {
             res.set_manifest(
                 r#"
@@ -23,4 +24,5 @@ fn main() {
         res.compile().expect("failed to compile Windows resources");
     }
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/zapret.ico");
 }

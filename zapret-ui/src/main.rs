@@ -1483,13 +1483,28 @@ impl eframe::App for ZapretApp {
     }
 }
 
+fn load_window_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/zapret.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() -> eframe::Result<()> {
     let start_minimized = std::env::args().any(|a| a == "--minimized");
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([920.0, 620.0])
+        .with_min_inner_size([780.0, 520.0])
+        .with_visible(!start_minimized);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([920.0, 620.0])
-            .with_min_inner_size([780.0, 520.0])
-            .with_visible(!start_minimized),
+        viewport,
         ..Default::default()
     };
 
