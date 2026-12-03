@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 
 use backend::{
     benchmark_detailed, check_app_update_fast, cleanup_old_self_update,
-    download_and_apply_app_update, download_latest_zapret, find_zapret_dir, get_game_filter,
-    get_ipset_mode, has_winws_binary, is_autostart_enabled, is_winws_running, list_strategies,
-    load_quick_check_targets, scan_all_strategies, set_autostart, set_game_filter, set_ipset_mode,
-    start_zapret, stop_zapret, update_ipset_list, AppConfig, AppUpdateInfo, CachedScanResult,
-    GameFilterMode, IpsetMode, ScanEvent, StrategyResult, StrategyStatus, UpdateCheckOutcome,
-    DISPLAY_VERSION,
+    download_and_apply_app_update_with_progress, download_latest_zapret, find_zapret_dir,
+    get_game_filter, get_ipset_mode, has_winws_binary, is_autostart_enabled, is_winws_running,
+    list_strategies, load_quick_check_targets, scan_all_strategies, set_autostart,
+    set_game_filter, set_ipset_mode, start_zapret, stop_zapret, update_ipset_list, AppConfig,
+    AppUpdateEvent, AppUpdateInfo, CachedScanResult, GameFilterMode, IpsetMode, ScanEvent,
+    StrategyResult, StrategyStatus, UpdateCheckOutcome, DISPLAY_VERSION,
 };
 use chrono::Local;
 use eframe::egui::{
@@ -354,7 +354,10 @@ struct ZapretApp {
     available_update: Option<AppUpdateInfo>,
     update_status_text: String,
     is_updating_app: bool,
-    app_update_rx: Option<Receiver<Result<PathBuf, String>>>,
+    app_update_rx: Option<Receiver<AppUpdateEvent>>,
+    app_update_progress: Option<(u64, Option<u64>)>,
+    app_update_error: Option<String>,
+    pending_restart_exit_at: Option<Instant>,
     running_before_scan: bool,
     strategy_before_scan: String,
 
@@ -469,6 +472,9 @@ impl ZapretApp {
             update_status_text: format!("Текущая версия: v{DISPLAY_VERSION}"),
             is_updating_app: false,
             app_update_rx: None,
+            app_update_progress: None,
+            app_update_error: None,
+            pending_restart_exit_at: None,
             running_before_scan: running,
             strategy_before_scan: active_strategy,
             game_filter,
@@ -756,13 +762,15 @@ impl ZapretApp {
             return;
         };
         self.is_updating_app = true;
-        self.update_status_text = format!("Скачивание и установка {}...", info.tag);
+        self.app_update_progress = Some((0, None));
+        self.app_update_error = None;
+        self.update_status_text = format!("Скачивание {}...", info.tag);
         self.log(format!("⬇ Скачиваю обновление {} с GitHub...", info.tag));
         let (tx, rx) = channel();
         self.app_update_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = download_and_apply_app_update(&info);
-            let _ = tx.send(res);
+            let res = download_and_apply_app_update_with_progress(&info, &tx);
+            let _ = tx.send(AppUpdateEvent::Finished(res));
         });
     }
 
@@ -979,35 +987,84 @@ impl ZapretApp {
             }
         }
 
+        if let Some(deadline) = self.pending_restart_exit_at {
+            if Instant::now() >= deadline {
+                std::process::exit(0);
+            }
+            ctx.request_repaint();
+        }
+
         if !self.is_checking_update
             && !self.is_updating_app
+            && self.pending_restart_exit_at.is_none()
             && self.last_update_check.elapsed() >= Duration::from_secs(10)
         {
             self.start_check_app_update(true);
         }
 
-        if let Some(ref rx) = self.app_update_rx {
-            match rx.try_recv() {
-                Ok(Ok(_path)) => {
-                    self.is_updating_app = false;
-                    self.app_update_rx = None;
-                    self.log("✅ Обновление установлено, перезапуск...");
-                    self.allow_exit = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if let Some(rx) = self.app_update_rx.take() {
+            let mut keep_rx = true;
+            let mut got_event = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(AppUpdateEvent::Progress { downloaded, total }) => {
+                        got_event = true;
+                        self.app_update_progress = Some((downloaded, total));
+                        let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+                        self.update_status_text = match total.filter(|&t| t > 0) {
+                            Some(t) => {
+                                let tot_mb = t as f64 / (1024.0 * 1024.0);
+                                let pct = ((downloaded as f64 / t as f64) * 100.0).clamp(0.0, 100.0);
+                                format!("Загрузка: {dl_mb:.1} / {tot_mb:.1} МБ ({pct:.0}%)")
+                            }
+                            None => format!("Загрузка: {dl_mb:.1} МБ"),
+                        };
+                    }
+                    Ok(AppUpdateEvent::Finished(Ok(_path))) => {
+                        got_event = true;
+                        keep_rx = false;
+                        self.is_updating_app = false;
+                        self.app_update_progress = None;
+                        self.app_update_error = None;
+                        self.update_status_text = "Перезапуск...".to_string();
+                        self.log("✅ Обновление установлено, перезапуск...");
+                        self.allow_exit = true;
+                        self.pending_restart_exit_at =
+                            Some(Instant::now() + Duration::from_millis(250));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        break;
+                    }
+                    Ok(AppUpdateEvent::Finished(Err(err))) => {
+                        got_event = true;
+                        keep_rx = false;
+                        self.is_updating_app = false;
+                        self.app_update_progress = None;
+                        self.app_update_error = Some(err.clone());
+                        self.update_status_text = format!("Ошибка обновления: {err}");
+                        self.log(format!("❌ {err}"));
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        keep_rx = false;
+                        if self.is_updating_app {
+                            got_event = true;
+                            self.is_updating_app = false;
+                            self.app_update_progress = None;
+                            let err = "Поток обновления завершился неожиданно".to_string();
+                            self.app_update_error = Some(err.clone());
+                            self.update_status_text = format!("Ошибка обновления: {err}");
+                            self.log(format!("❌ {err}"));
+                        }
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 }
-                Ok(Err(err)) => {
-                    self.is_updating_app = false;
-                    self.app_update_rx = None;
-                    self.update_status_text = format!("Ошибка обновления: {err}");
-                    self.log(format!("❌ {err}"));
-                    ctx.request_repaint();
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.is_updating_app = false;
-                    self.app_update_rx = None;
-                    ctx.request_repaint();
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            if keep_rx {
+                self.app_update_rx = Some(rx);
+            }
+            if got_event {
+                ctx.request_repaint();
             }
         }
 
@@ -1292,15 +1349,25 @@ impl ZapretApp {
             ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                 ui.add_space(2.0);
                 if let Some(tag) = avail_tag {
+                    let btn_label = if self.is_updating_app {
+                        match self.app_update_progress {
+                            Some((dl, Some(tot))) if tot > 0 => {
+                                let pct = ((dl as f64 / tot as f64) * 100.0).clamp(0.0, 100.0);
+                                format!("Загрузка {pct:.0}%...")
+                            }
+                            Some((dl, None)) if dl > 0 => {
+                                format!("Загрузка {:.1} МБ...", dl as f64 / (1024.0 * 1024.0))
+                            }
+                            _ => "Установка...".to_string(),
+                        }
+                    } else {
+                        format!("Обновить до {tag}")
+                    };
                     let upd_btn = egui::Button::new(
-                        RichText::new(if self.is_updating_app {
-                            "Установка...".to_string()
-                        } else {
-                            format!("Обновить до {tag}")
-                        })
-                        .strong()
-                        .size(12.5)
-                        .color(ACCENT_EMERALD_DARK),
+                        RichText::new(btn_label)
+                            .strong()
+                            .size(12.5)
+                            .color(ACCENT_EMERALD_DARK),
                     )
                     .fill(ACCENT_EMERALD_LT)
                     .rounding(Rounding::same(10.0))
@@ -1407,16 +1474,36 @@ impl ZapretApp {
     }
 
     fn draw_dashboard(&mut self, ui: &mut Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("dashboard_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.draw_dashboard_content(ui);
+            });
+    }
+
+    fn draw_dashboard_content(&mut self, ui: &mut Ui) {
+        let time = ui.ctx().input(|i| i.time as f32);
         if let Some(info) = self.available_update.clone() {
             let mut do_update = false;
+            let has_err = self.app_update_error.is_some();
             Frame::none()
-                .fill(Color32::from_rgb(13, 39, 34))
-                .stroke(Stroke::new(1.0_f32, ACCENT_EMERALD))
+                .fill(if has_err {
+                    Color32::from_rgb(42, 18, 26)
+                } else {
+                    Color32::from_rgb(13, 39, 34)
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if has_err { ACCENT_ROSE } else { ACCENT_EMERALD },
+                ))
                 .rounding(Rounding::same(13.0))
                 .inner_margin(Margin::symmetric(16.0, 12.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        let left_w = (ui.available_width() - 172.0).max(200.0);
                         ui.vertical(|ui| {
+                            ui.set_max_width(left_w);
                             ui.label(
                                 RichText::new(format!(
                                     "Доступно обновление Zapret Control {} (текущая v{DISPLAY_VERSION})",
@@ -1444,17 +1531,30 @@ impl ZapretApp {
                             }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let btn_text = if self.is_updating_app {
+                                match self.app_update_progress {
+                                    Some((dl, Some(tot))) if tot > 0 => {
+                                        let pct = ((dl as f64 / tot as f64) * 100.0).clamp(0.0, 100.0);
+                                        format!("Загрузка {pct:.0}%...")
+                                    }
+                                    Some((dl, None)) if dl > 0 => {
+                                        format!("Загрузка {:.1} МБ...", dl as f64 / (1024.0 * 1024.0))
+                                    }
+                                    _ => "Установка...".to_string(),
+                                }
+                            } else if has_err {
+                                "Повторить".to_string()
+                            } else {
+                                "Обновить сейчас".to_string()
+                            };
                             let upd_btn = egui::Button::new(
-                                RichText::new(if self.is_updating_app {
-                                    "Установка..."
-                                } else {
-                                    "Обновить сейчас"
-                                })
-                                .strong()
-                                .color(ACCENT_EMERALD_DARK),
+                                RichText::new(btn_text)
+                                    .strong()
+                                    .color(ACCENT_EMERALD_DARK),
                             )
                             .fill(ACCENT_EMERALD_LT)
-                            .min_size(Vec2::new(150.0, 34.0));
+                            .rounding(Rounding::same(10.0))
+                            .min_size(Vec2::new(154.0, 34.0));
                             if ui
                                 .add_enabled(!self.is_updating_app && !self.is_scanning, upd_btn)
                                 .clicked()
@@ -1463,6 +1563,64 @@ impl ZapretApp {
                             }
                         });
                     });
+
+                    if self.is_updating_app {
+                        ui.add_space(8.0);
+                        let (frac_opt, status_txt) = match self.app_update_progress {
+                            Some((dl, Some(tot))) if tot > 0 => {
+                                let f = (dl as f32 / tot as f32).clamp(0.0, 1.0);
+                                let dl_mb = dl as f64 / (1024.0 * 1024.0);
+                                let tot_mb = tot as f64 / (1024.0 * 1024.0);
+                                (
+                                    Some(f),
+                                    format!("{dl_mb:.1} / {tot_mb:.1} МБ ({:.0}%)", f * 100.0),
+                                )
+                            }
+                            Some((dl, _)) if dl > 0 => {
+                                let dl_mb = dl as f64 / (1024.0 * 1024.0);
+                                (None, format!("Загружено {dl_mb:.1} МБ..."))
+                            }
+                            _ => (None, "Подключение к GitHub...".to_string()),
+                        };
+                        ui.horizontal(|ui| {
+                            let bar_w = (ui.available_width() - 175.0).max(160.0);
+                            let bar_rect = ui.allocate_space(Vec2::new(bar_w, 6.0)).1;
+                            let p = ui.painter();
+                            p.rect_filled(bar_rect, 3.0, BG_TRACK);
+                            if let Some(frac) = frac_opt {
+                                if frac > 0.0 {
+                                    let fill_rect = Rect::from_min_size(
+                                        bar_rect.min,
+                                        Vec2::new(bar_rect.width() * frac, bar_rect.height()),
+                                    );
+                                    p.rect_filled(fill_rect, 3.0, ACCENT_EMERALD_LT);
+                                }
+                            } else {
+                                let sweep = (time * 1.1).fract();
+                                let w = bar_rect.width() * 0.30;
+                                let sx = bar_rect.left() - w + (bar_rect.width() + w) * sweep;
+                                let pill = Rect::from_min_size(
+                                    Pos2::new(sx, bar_rect.top()),
+                                    Vec2::new(w, bar_rect.height()),
+                                )
+                                .intersect(bar_rect);
+                                p.rect_filled(pill, 3.0, ACCENT_EMERALD_LT);
+                            }
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(status_txt)
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(209, 250, 229)),
+                            );
+                        });
+                    } else if let Some(ref err) = self.app_update_error {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!("❌ Ошибка обновления: {err}"))
+                                .size(12.0)
+                                .color(ACCENT_ROSE),
+                        );
+                    }
                 });
             ui.add_space(10.0);
             if do_update {
@@ -1487,7 +1645,6 @@ impl ZapretApp {
         }
 
         // Animated Hero Control Card
-        let time = ui.ctx().input(|i| i.time as f32);
         let hero_t = ui
             .ctx()
             .animate_bool_with_time(Id::new("hero_card_active"), self.running, 0.34);
@@ -1629,7 +1786,7 @@ impl ZapretApp {
         // Two Action Cards
         ui.columns(2, |cols| {
             Self::card_frame().show(&mut cols[0], |ui| {
-                ui.set_min_height(132.0);
+                ui.set_min_height(148.0);
                 ui.label(
                     RichText::new("Умный подбор стратегии")
                         .size(15.5)
@@ -1655,40 +1812,21 @@ impl ZapretApp {
                 .fill(ACCENT_INDIGO)
                 .stroke(Stroke::new(1.0_f32, ACCENT_INDIGO_LT))
                 .rounding(Rounding::same(10.0))
-                .min_size(Vec2::new(ui.available_width(), 40.0));
+                .min_size(Vec2::new(ui.available_width(), 38.0));
                 if ui.add_enabled(!self.is_scanning, scan_btn).clicked() {
                     self.start_scan();
                 }
             });
 
             Self::card_frame().show(&mut cols[1], |ui| {
-                ui.set_min_height(132.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Быстрая проверка серверов")
-                            .size(15.5)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let ping_btn = egui::Button::new(
-                            RichText::new(if self.is_pinging {
-                                "Проверка..."
-                            } else {
-                                "Проверить пинг"
-                            })
-                            .strong(),
-                        )
-                        .min_size(Vec2::new(125.0, 32.0));
-                        if ui
-                            .add_enabled(!self.is_pinging && !self.is_scanning, ping_btn)
-                            .clicked()
-                        {
-                            self.start_quick_ping();
-                        }
-                    });
-                });
-                ui.add_space(6.0);
+                ui.set_min_height(148.0);
+                ui.label(
+                    RichText::new("Быстрая проверка серверов")
+                        .size(15.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
                 if self.is_pinging {
                     ui.horizontal(|ui| {
                         let (sp_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
@@ -1750,6 +1888,26 @@ impl ZapretApp {
                             });
                         }
                     });
+                }
+                ui.add_space(12.0);
+                let ping_btn = egui::Button::new(
+                    RichText::new(if self.is_pinging {
+                        "Проверка..."
+                    } else {
+                        "Проверить пинг"
+                    })
+                    .strong()
+                    .color(TEXT_PRIMARY),
+                )
+                .fill(BG_CARD_ALT)
+                .stroke(Stroke::new(1.0_f32, BORDER_BRIGHT))
+                .rounding(Rounding::same(10.0))
+                .min_size(Vec2::new(ui.available_width(), 38.0));
+                if ui
+                    .add_enabled(!self.is_pinging && !self.is_scanning, ping_btn)
+                    .clicked()
+                {
+                    self.start_quick_ping();
                 }
             });
         });
@@ -2565,6 +2723,7 @@ impl eframe::App for ZapretApp {
             || self.is_downloading
             || manual_check
             || self.is_updating_app
+            || self.pending_restart_exit_at.is_some()
         {
             ctx.request_repaint();
         } else if self.running && !is_minimized {
@@ -2589,8 +2748,8 @@ fn load_window_icon() -> Option<egui::IconData> {
 fn main() -> eframe::Result<()> {
     let start_minimized = std::env::args().any(|a| a == "--minimized");
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([960.0, 640.0])
-        .with_min_inner_size([900.0, 580.0])
+        .with_inner_size([980.0, 690.0])
+        .with_min_inner_size([900.0, 620.0])
         .with_visible(!start_minimized);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));

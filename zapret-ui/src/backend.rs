@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use sysinfo::{ProcessesToUpdate, System};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DISPLAY_VERSION: &str = "1.0.4.5";
+pub const DISPLAY_VERSION: &str = "1.0.5";
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 const CONFIG_FILENAME: &str = "zapret_gui_config.json";
 const TASK_NAME: &str = "ZapretControlRust";
@@ -1217,7 +1217,9 @@ fn check_latest_tag_via_redirect() -> Result<Option<String>, String> {
 }
 
 pub fn check_app_update_fast(known_tag: Option<&str>) -> Result<UpdateCheckOutcome, String> {
-    let local_ver = parse_semver(APP_VERSION).unwrap_or((1, 0, 0, 0));
+    let local_ver = parse_semver(DISPLAY_VERSION)
+        .or_else(|| parse_semver(APP_VERSION))
+        .unwrap_or((1, 0, 0, 0));
 
     if let Some(tag) = check_latest_tag_via_redirect()? {
         if let Some(remote_ver) = parse_semver(&tag) {
@@ -1266,7 +1268,9 @@ pub fn check_app_update() -> Result<Option<AppUpdateInfo>, String> {
 
     let remote_ver = parse_semver(&tag)
         .ok_or_else(|| format!("Некорректный формат версии: {tag}"))?;
-    let local_ver = parse_semver(APP_VERSION).unwrap_or((1, 0, 0, 0));
+    let local_ver = parse_semver(DISPLAY_VERSION)
+        .or_else(|| parse_semver(APP_VERSION))
+        .unwrap_or((1, 0, 0, 0));
 
     if remote_ver <= local_ver {
         return Ok(None);
@@ -1327,23 +1331,63 @@ pub fn check_app_update() -> Result<Option<AppUpdateInfo>, String> {
     }))
 }
 
-pub fn download_and_apply_app_update(info: &AppUpdateInfo) -> Result<PathBuf, String> {
+pub enum AppUpdateEvent {
+    Progress {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Finished(Result<PathBuf, String>),
+}
+
+pub fn download_and_apply_app_update_with_progress(
+    info: &AppUpdateInfo,
+    tx: &Sender<AppUpdateEvent>,
+) -> Result<PathBuf, String> {
     if !is_allowed_github_url(&info.download_url) {
         return Err("Недопустимый URL загрузки обновления".to_string());
     }
 
     let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(120))
         .user_agent(format!("zapret-control/{APP_VERSION}"))
         .build()
         .map_err(|e| e.to_string())?;
 
-    let bytes = client
+    let mut resp = client
         .get(&info.download_url)
         .send()
         .and_then(|r| r.error_for_status())
-        .and_then(|r| r.bytes())
         .map_err(|e| format!("Ошибка скачивания обновления: {e}"))?;
+
+    let total = resp.content_length();
+    let _ = tx.send(AppUpdateEvent::Progress {
+        downloaded: 0,
+        total,
+    });
+
+    let mut bytes = Vec::with_capacity(total.unwrap_or(10 * 1024 * 1024) as usize);
+    let mut buf = [0u8; 32 * 1024];
+    let mut last_notify = Instant::now();
+    loop {
+        let n = std::io::Read::read(&mut resp, &mut buf)
+            .map_err(|e| format!("Ошибка чтения потока загрузки: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        if last_notify.elapsed() >= Duration::from_millis(60) {
+            last_notify = Instant::now();
+            let _ = tx.send(AppUpdateEvent::Progress {
+                downloaded: bytes.len() as u64,
+                total,
+            });
+        }
+    }
+    let _ = tx.send(AppUpdateEvent::Progress {
+        downloaded: bytes.len() as u64,
+        total: Some(bytes.len() as u64),
+    });
 
     if let Some(ref exp) = info.expected_sha256 {
         verify_sha256_hex(&bytes, exp)?;
@@ -1364,16 +1408,16 @@ pub fn download_and_apply_app_update(info: &AppUpdateInfo) -> Result<PathBuf, St
                 .map(|n| n == "zapret-control.exe")
                 .unwrap_or(false);
             if is_target {
-                let mut buf = Vec::with_capacity(entry.size() as usize);
-                std::io::Read::read_to_end(&mut entry, &mut buf)
+                let mut zbuf = Vec::with_capacity(entry.size() as usize);
+                std::io::Read::read_to_end(&mut entry, &mut zbuf)
                     .map_err(|e| format!("Ошибка извлечения exe: {e}"))?;
-                found = Some(buf);
+                found = Some(zbuf);
                 break;
             }
         }
         found.ok_or_else(|| "В архиве обновления не найден zapret-control.exe".to_string())?
     } else {
-        bytes.to_vec()
+        bytes
     };
 
     if exe_bytes.len() < 512 * 1024 || &exe_bytes[..2] != b"MZ" {
@@ -1382,6 +1426,10 @@ pub fn download_and_apply_app_update(info: &AppUpdateInfo) -> Result<PathBuf, St
 
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Не удалось определить путь exe: {e}"))?;
+    let exe_dir = current_exe
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(get_app_base_dir);
     let new_path = PathBuf::from(format!("{}.new", current_exe.display()));
     let old_path = PathBuf::from(format!("{}.old", current_exe.display()));
 
@@ -1403,10 +1451,17 @@ pub fn download_and_apply_app_update(info: &AppUpdateInfo) -> Result<PathBuf, St
     }
 
     Command::new(&current_exe)
+        .current_dir(&exe_dir)
         .spawn()
         .map_err(|e| format!("Обновление записано, но не удалось перезапустить: {e}"))?;
 
     Ok(current_exe)
+}
+
+#[allow(dead_code)]
+pub fn download_and_apply_app_update(info: &AppUpdateInfo) -> Result<PathBuf, String> {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    download_and_apply_app_update_with_progress(info, &tx)
 }
 
 #[cfg(test)]
