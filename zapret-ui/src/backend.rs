@@ -9,8 +9,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sysinfo::{ProcessesToUpdate, System};
 
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 const CONFIG_FILENAME: &str = "zapret_gui_config.json";
 const TASK_NAME: &str = "ZapretControlRust";
@@ -18,6 +20,8 @@ const IPSET_UPDATE_URL: &str =
     "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/ipset-service.txt";
 const ZAPRET_RELEASE_API: &str =
     "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/latest";
+const SELF_RELEASE_API: &str =
+    "https://api.github.com/repos/jdhka-dev/zapret-control/releases/latest";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameFilterMode {
@@ -160,7 +164,64 @@ pub enum ScanEvent {
         total: usize,
         result: StrategyResult,
     },
-    Finished(Vec<StrategyResult>),
+    Finished {
+        results: Vec<StrategyResult>,
+        cancelled: bool,
+    },
+}
+
+fn natural_version_tokens(s: &str) -> Vec<(bool, u64, String)> {
+    let mut tokens = Vec::new();
+    let mut buf = String::new();
+    let mut is_num: Option<bool> = None;
+
+    for ch in s.chars() {
+        let d = ch.is_ascii_digit();
+        match is_num {
+            Some(prev) if prev == d => buf.push(ch),
+            Some(prev) => {
+                if prev {
+                    tokens.push((true, buf.parse::<u64>().unwrap_or(0), String::new()));
+                } else {
+                    tokens.push((false, 0, buf.to_ascii_lowercase()));
+                }
+                buf.clear();
+                buf.push(ch);
+                is_num = Some(d);
+            }
+            None => {
+                buf.push(ch);
+                is_num = Some(d);
+            }
+        }
+    }
+    if let Some(prev) = is_num {
+        if prev {
+            tokens.push((true, buf.parse::<u64>().unwrap_or(0), String::new()));
+        } else {
+            tokens.push((false, 0, buf.to_ascii_lowercase()));
+        }
+    }
+    tokens
+}
+
+fn compare_natural_desc(a: &Path, b: &Path) -> std::cmp::Ordering {
+    let an = a.file_name().unwrap_or_default().to_string_lossy();
+    let bn = b.file_name().unwrap_or_default().to_string_lossy();
+    let ta = natural_version_tokens(&an);
+    let tb = natural_version_tokens(&bn);
+    for (xa, xb) in ta.iter().zip(tb.iter()) {
+        let ord = match (xa.0, xb.0) {
+            (true, true) => xb.1.cmp(&xa.1),
+            (false, false) => xb.2.cmp(&xa.2),
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    tb.len().cmp(&ta.len())
 }
 
 pub fn get_app_base_dir() -> PathBuf {
@@ -192,18 +253,19 @@ pub fn find_zapret_dir(custom: Option<&str>) -> Option<PathBuf> {
         }
     }
 
-    // Expand any `zapret` subdirectories
+    // Expand any `zapret` subdirectories, checking newest version directories first
     let mut expanded = Vec::new();
     for dir in candidates {
         expanded.push(dir.clone());
         if dir.is_dir() {
             if let Ok(entries) = fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_dir() {
-                        expanded.push(p);
-                    }
-                }
+                let mut subdirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                subdirs.sort_by(|a, b| compare_natural_desc(a, b));
+                expanded.extend(subdirs);
             }
         }
     }
@@ -369,6 +431,33 @@ pub fn list_strategies(zapret_dir: &Path) -> Vec<PathBuf> {
     bats
 }
 
+fn unescape_batch_carets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_quotes = false;
+
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            out.push(ch);
+        } else if ch == '^' {
+            if let Some(&next) = chars.peek() {
+                if !in_quotes || next == '!' {
+                    chars.next();
+                    out.push(next);
+                } else {
+                    out.push(ch);
+                }
+            } else {
+                out.push(ch);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn split_windows_args(input: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
@@ -401,12 +490,16 @@ pub fn parse_bat_args(zapret_dir: &Path, bat_path: &Path) -> Result<(PathBuf, Ve
     let winws_line = normalized
         .lines()
         .find(|l| {
-            let low = l.to_lowercase();
-            low.contains("winws.exe") || low.contains("winws2.exe")
+            let trimmed = l.trim_start();
+            let low_trim = trimmed.to_ascii_lowercase();
+            if trimmed.starts_with("::") || low_trim.starts_with("rem ") || low_trim == "rem" {
+                return false;
+            }
+            low_trim.contains("winws.exe") || low_trim.contains("winws2.exe")
         })
         .ok_or_else(|| format!("Команда winws.exe не найдена в {:?}", bat_path.file_name()))?;
 
-    let low_line = winws_line.to_lowercase();
+    let low_line = winws_line.to_ascii_lowercase();
     let exe_name = if low_line.contains("winws2.exe") {
         "winws2.exe"
     } else {
@@ -439,7 +532,8 @@ pub fn parse_bat_args(zapret_dir: &Path, bat_path: &Path) -> Result<(PathBuf, Ve
         .replace("%GameFilterTCP%", gf_tcp)
         .replace("%GameFilterUDP%", gf_udp);
 
-    let args = split_windows_args(expanded.trim());
+    let unescaped = unescape_batch_carets(expanded.trim());
+    let args = split_windows_args(unescaped.trim());
     let exe_path = zapret_dir.join("bin").join(exe_name);
     Ok((exe_path, args))
 }
@@ -635,7 +729,6 @@ pub fn benchmark_detailed(targets: &[ScanTarget]) -> Vec<(String, Option<f64>)> 
         .connect_timeout(Duration::from_millis(3000))
         .http1_only()
         .tcp_nodelay(true)
-        .danger_accept_invalid_certs(true)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("Mozilla/5.0")
         .build()
@@ -697,9 +790,11 @@ pub fn scan_all_strategies(
     let targets = load_scan_targets(Some(zapret_dir));
     let total_bats = bats.len();
     let mut results = Vec::new();
+    let mut cancelled = false;
 
     for (idx, bat) in bats.iter().enumerate() {
         if cancel_flag.load(Ordering::Relaxed) {
+            cancelled = true;
             break;
         }
         let name = bat
@@ -725,6 +820,10 @@ pub fn scan_all_strategies(
         let res = match start_zapret(zapret_dir, &name) {
             Ok((_child, _)) => {
                 std::thread::sleep(Duration::from_millis(700));
+                if cancel_flag.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    break;
+                }
                 if !is_winws_running() {
                     StrategyResult {
                         name: name.clone(),
@@ -769,6 +868,11 @@ pub fn scan_all_strategies(
             result: res.clone(),
         });
         results.push(res);
+
+        if cancel_flag.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
     }
 
     results.sort_by(|a, b| {
@@ -779,7 +883,7 @@ pub fn scan_all_strategies(
         })
     });
 
-    let _ = tx.send(ScanEvent::Finished(results));
+    let _ = tx.send(ScanEvent::Finished { results, cancelled });
 }
 
 pub fn is_autostart_enabled() -> bool {
@@ -829,10 +933,33 @@ pub fn set_autostart(enabled: bool) -> Result<String, String> {
     }
 }
 
+fn is_allowed_github_url(url: &str) -> bool {
+    url.starts_with("https://github.com/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
+        || url.starts_with("https://api.github.com/")
+}
+
+fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
+    let actual: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if actual.eq_ignore_ascii_case(expected_hex.trim()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Не совпала контрольная сумма SHA-256 (ожидалось {}, получено {})",
+            expected_hex.trim(),
+            actual
+        ))
+    }
+}
+
 pub fn download_latest_zapret() -> Result<PathBuf, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(60))
-        .user_agent("zapret-control/1.0")
+        .user_agent(format!("zapret-control/{APP_VERSION}"))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -845,20 +972,37 @@ pub fn download_latest_zapret() -> Result<PathBuf, String> {
     let release: serde_json::Value = serde_json::from_str(&release_text)
         .map_err(|e| format!("Ошибка разбора ответа GitHub: {e}"))?;
 
+    let tag_raw = release["tag_name"].as_str().unwrap_or("latest");
+    let safe_tag: String = tag_raw
+        .trim_start_matches(['v', 'V'])
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let folder_tag = if safe_tag.is_empty() { "latest".to_string() } else { safe_tag };
+
     let assets = release["assets"]
         .as_array()
         .ok_or_else(|| "Не найдены файлы в релизе GitHub".to_string())?;
-    let zip_url = assets
+    let (zip_url, expected_sha) = assets
         .iter()
         .find_map(|a| {
             let name = a["name"].as_str()?;
             if name.ends_with(".zip") {
-                a["browser_download_url"].as_str().map(|s| s.to_string())
+                let url = a["browser_download_url"].as_str()?.to_string();
+                let sha = a["digest"]
+                    .as_str()
+                    .and_then(|d| d.strip_prefix("sha256:"))
+                    .map(|s| s.to_string());
+                Some((url, sha))
             } else {
                 None
             }
         })
         .ok_or_else(|| "Не найден .zip архив в последнем релизе".to_string())?;
+
+    if !is_allowed_github_url(&zip_url) {
+        return Err("Недопустимый URL загрузки релиза".to_string());
+    }
 
     let bytes = client
         .get(&zip_url)
@@ -867,15 +1011,297 @@ pub fn download_latest_zapret() -> Result<PathBuf, String> {
         .and_then(|r| r.bytes())
         .map_err(|e| format!("Ошибка скачивания архива: {e}"))?;
 
+    if let Some(ref exp) = expected_sha {
+        verify_sha256_hex(&bytes, exp)?;
+    }
+
+    // Stop winws.exe / WinDivert before overwriting zapret files
+    let _ = stop_zapret();
+
     let target_root = get_app_base_dir().join("zapret");
     fs::create_dir_all(&target_root).map_err(|e| format!("Не удалось создать папку: {e}"))?;
 
     let reader = std::io::Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(reader).map_err(|e| format!("Ошибка чтения ZIP: {e}"))?;
+
+    let mut has_root_bin = false;
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i) {
+            if let Some(p) = entry.enclosed_name() {
+                if p == Path::new("bin/winws.exe") || p == Path::new("bin\\winws.exe") {
+                    has_root_bin = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let extract_dir = if has_root_bin {
+        target_root.join(format!("zapret-discord-youtube-{folder_tag}"))
+    } else {
+        target_root.clone()
+    };
+    fs::create_dir_all(&extract_dir).map_err(|e| format!("Не удалось создать папку распаковки: {e}"))?;
+
     archive
-        .extract(&target_root)
+        .extract(&extract_dir)
         .map_err(|e| format!("Ошибка распаковки ZIP: {e}"))?;
+
+    if extract_dir.join("bin").join("winws.exe").is_file() {
+        return Ok(extract_dir);
+    }
 
     find_zapret_dir(None)
         .ok_or_else(|| "Архив распакован, но bin\\winws.exe не найден".to_string())
+}
+
+#[derive(Debug, Clone)]
+pub struct AppUpdateInfo {
+    pub tag: String,
+    pub notes: String,
+    pub html_url: String,
+    pub download_url: String,
+    pub expected_sha256: Option<String>,
+    pub is_zip: bool,
+}
+
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?.trim();
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn cleanup_old_self_update() {
+    if let Ok(exe) = std::env::current_exe() {
+        let old = PathBuf::from(format!("{}.old", exe.display()));
+        if old.is_file() {
+            let _ = fs::remove_file(old);
+        }
+        let staged = PathBuf::from(format!("{}.new", exe.display()));
+        if staged.is_file() {
+            let _ = fs::remove_file(staged);
+        }
+    }
+}
+
+pub fn check_app_update() -> Result<Option<AppUpdateInfo>, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent(format!("zapret-control/{APP_VERSION}"))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let release_text = client
+        .get(SELF_RELEASE_API)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.text())
+        .map_err(|e| format!("Ошибка проверки обновлений: {e}"))?;
+
+    let release: serde_json::Value = serde_json::from_str(&release_text)
+        .map_err(|e| format!("Ошибка ответа GitHub API: {e}"))?;
+
+    let tag = release["tag_name"]
+        .as_str()
+        .ok_or_else(|| "В релизе отсутствует tag_name".to_string())?
+        .to_string();
+
+    let remote_ver = parse_semver(&tag)
+        .ok_or_else(|| format!("Некорректный формат версии: {tag}"))?;
+    let local_ver = parse_semver(APP_VERSION).unwrap_or((1, 0, 0));
+
+    if remote_ver <= local_ver {
+        return Ok(None);
+    }
+
+    let assets = release["assets"]
+        .as_array()
+        .ok_or_else(|| "В релизе нет файлов для загрузки".to_string())?;
+
+    let exe_asset = assets.iter().find(|a| {
+        a["name"]
+            .as_str()
+            .map(|n| n.eq_ignore_ascii_case("zapret-control.exe"))
+            .unwrap_or(false)
+    });
+    let zip_asset = assets.iter().find(|a| {
+        a["name"]
+            .as_str()
+            .map(|n| n.to_ascii_lowercase().ends_with(".zip"))
+            .unwrap_or(false)
+    });
+
+    let (chosen, is_zip) = if let Some(a) = exe_asset {
+        (a, false)
+    } else if let Some(a) = zip_asset {
+        (a, true)
+    } else {
+        return Err("В новом релизе не найден zapret-control.exe".to_string());
+    };
+
+    let download_url = chosen["browser_download_url"]
+        .as_str()
+        .ok_or_else(|| "Не найден URL загрузки обновления".to_string())?
+        .to_string();
+
+    if !is_allowed_github_url(&download_url) {
+        return Err("Недопустимый URL обновления".to_string());
+    }
+
+    let expected_sha256 = chosen["digest"]
+        .as_str()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .map(|s| s.to_string());
+
+    let html_url = release["html_url"]
+        .as_str()
+        .unwrap_or("https://github.com/jdhka-dev/zapret-control/releases")
+        .to_string();
+    let notes = release["body"].as_str().unwrap_or("").trim().to_string();
+
+    Ok(Some(AppUpdateInfo {
+        tag,
+        notes,
+        html_url,
+        download_url,
+        expected_sha256,
+        is_zip,
+    }))
+}
+
+pub fn download_and_apply_app_update(info: &AppUpdateInfo) -> Result<PathBuf, String> {
+    if !is_allowed_github_url(&info.download_url) {
+        return Err("Недопустимый URL загрузки обновления".to_string());
+    }
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .user_agent(format!("zapret-control/{APP_VERSION}"))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let bytes = client
+        .get(&info.download_url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.bytes())
+        .map_err(|e| format!("Ошибка скачивания обновления: {e}"))?;
+
+    if let Some(ref exp) = info.expected_sha256 {
+        verify_sha256_hex(&bytes, exp)?;
+    }
+
+    let exe_bytes: Vec<u8> = if info.is_zip {
+        let reader = std::io::Cursor::new(&bytes[..]);
+        let mut archive =
+            zip::ZipArchive::new(reader).map_err(|e| format!("Ошибка чтения ZIP: {e}"))?;
+        let mut found = None;
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| format!("Ошибка чтения записи ZIP: {e}"))?;
+            let is_target = entry
+                .enclosed_name()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+                .map(|n| n == "zapret-control.exe")
+                .unwrap_or(false);
+            if is_target {
+                let mut buf = Vec::with_capacity(entry.size() as usize);
+                std::io::Read::read_to_end(&mut entry, &mut buf)
+                    .map_err(|e| format!("Ошибка извлечения exe: {e}"))?;
+                found = Some(buf);
+                break;
+            }
+        }
+        found.ok_or_else(|| "В архиве обновления не найден zapret-control.exe".to_string())?
+    } else {
+        bytes.to_vec()
+    };
+
+    if exe_bytes.len() < 512 * 1024 || &exe_bytes[..2] != b"MZ" {
+        return Err("Скачанный файл не является корректным Windows EXE".to_string());
+    }
+
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("Не удалось определить путь exe: {e}"))?;
+    let new_path = PathBuf::from(format!("{}.new", current_exe.display()));
+    let old_path = PathBuf::from(format!("{}.old", current_exe.display()));
+
+    if old_path.exists() {
+        let _ = fs::remove_file(&old_path);
+    }
+    fs::write(&new_path, &exe_bytes)
+        .map_err(|e| format!("Не удалось записать обновление: {e}"))?;
+
+    if let Err(e) = fs::rename(&current_exe, &old_path) {
+        let _ = fs::remove_file(&new_path);
+        return Err(format!("Не удалось подготовить замену exe: {e}"));
+    }
+
+    if let Err(e) = fs::rename(&new_path, &current_exe) {
+        let _ = fs::rename(&old_path, &current_exe);
+        let _ = fs::remove_file(&new_path);
+        return Err(format!("Не удалось заменить exe: {e}"));
+    }
+
+    Command::new(&current_exe)
+        .spawn()
+        .map_err(|e| format!("Обновление записано, но не удалось перезапустить: {e}"))?;
+
+    Ok(current_exe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_bat_args_fake_tls_auto_and_cyrillic() {
+        let tmp = std::env::temp_dir().join("zapret_control_unit_test_bat");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("bin")).unwrap();
+        fs::create_dir_all(tmp.join("lists")).unwrap();
+        fs::create_dir_all(tmp.join("utils")).unwrap();
+
+        let bat = tmp.join("general (FAKE TLS AUTO).bat");
+        let content = "\
+@echo off\r\n\
+:: comment referencing winws.exe should be ignored\r\n\
+rem another comment with winws.exe\r\n\
+set \"BIN=%~dp0bin\\\"\r\n\
+set \"LISTS=%~dp0lists\\\"\r\n\
+start \"запрет: тест\" /min \"%BIN%winws.exe\" --wf-tcp=80,443,%GameFilterTCP% ^\r\n\
+--filter-tcp=443 --hostlist=\"%LISTS%list-general.txt\" --dpi-desync-fake-tls=0x00000000 --dpi-desync-fake-tls=^!\r\n";
+        fs::write(&bat, content).unwrap();
+
+        let (exe, args) = parse_bat_args(&tmp, &bat).unwrap();
+        assert_eq!(exe, tmp.join("bin").join("winws.exe"));
+        assert!(args.contains(&"--wf-tcp=80,443,12".to_string()));
+        assert!(args.contains(&"--dpi-desync-fake-tls=!".to_string()), "got args: {:?}", args);
+        assert!(!args.iter().any(|a| a.contains("^!")), "caret left unescaped: {:?}", args);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_parse_semver() {
+        assert_eq!(parse_semver("v1.0.1"), Some((1, 0, 1)));
+        assert_eq!(parse_semver("1.10.4"), Some((1, 10, 4)));
+        assert!(parse_semver("v1.10.0").unwrap() > parse_semver("1.2.9").unwrap());
+        assert!(parse_semver("v1.0.1").unwrap() > parse_semver("1.0.0").unwrap());
+    }
+
+    #[test]
+    fn test_natural_version_sort_desc() {
+        let a = PathBuf::from("zapret-discord-youtube-1.10.4");
+        let b = PathBuf::from("zapret-discord-youtube-1.10.5");
+        let c = PathBuf::from("zapret-discord-youtube-1.9.9");
+        let mut items = vec![c.clone(), a.clone(), b.clone()];
+        items.sort_by(|x, y| compare_natural_desc(x, y));
+        assert_eq!(items, vec![b, a, c]);
+    }
 }

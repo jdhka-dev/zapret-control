@@ -9,11 +9,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use backend::{
-    benchmark_detailed, download_latest_zapret, find_zapret_dir, get_game_filter, get_ipset_mode,
+    benchmark_detailed, check_app_update, cleanup_old_self_update, download_and_apply_app_update,
+    download_latest_zapret, find_zapret_dir, get_game_filter, get_ipset_mode,
     is_autostart_enabled, is_winws_running, list_strategies, load_quick_check_targets,
     scan_all_strategies, set_autostart, set_game_filter, set_ipset_mode, start_zapret,
-    stop_zapret, update_ipset_list, AppConfig, CachedScanResult, GameFilterMode, IpsetMode,
-    ScanEvent, StrategyResult, StrategyStatus,
+    stop_zapret, update_ipset_list, AppConfig, AppUpdateInfo, CachedScanResult, GameFilterMode,
+    IpsetMode, ScanEvent, StrategyResult, StrategyStatus, APP_VERSION,
 };
 use chrono::Local;
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
@@ -92,6 +93,16 @@ struct ZapretApp {
     is_downloading: bool,
     download_rx: Option<Receiver<Result<PathBuf, String>>>,
 
+    // App self-updater
+    is_checking_update: bool,
+    update_check_rx: Option<Receiver<Result<Option<AppUpdateInfo>, String>>>,
+    available_update: Option<AppUpdateInfo>,
+    update_status_text: String,
+    is_updating_app: bool,
+    app_update_rx: Option<Receiver<Result<PathBuf, String>>>,
+    running_before_scan: bool,
+    strategy_before_scan: String,
+
     // Settings state
     game_filter: GameFilterMode,
     gf_tcp: String,
@@ -104,6 +115,7 @@ struct ZapretApp {
 
     // Tray
     tray_icon: Option<TrayIcon>,
+    tray_toggle_item: MenuItem,
     tray_toggle_id: tray_icon::menu::MenuId,
     tray_scan_id: tray_icon::menu::MenuId,
     tray_show_id: tray_icon::menu::MenuId,
@@ -113,6 +125,7 @@ struct ZapretApp {
 
 impl ZapretApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cleanup_old_self_update();
         Self::configure_style(&cc.egui_ctx);
 
         let config = AppConfig::load();
@@ -171,7 +184,7 @@ impl ZapretApp {
             zapret_dir,
             tab: Tab::Dashboard,
             running,
-            active_strategy,
+            active_strategy: active_strategy.clone(),
             last_status_check: Instant::now(),
             strategies: Vec::new(),
             is_scanning: false,
@@ -185,6 +198,14 @@ impl ZapretApp {
             last_ping_details: Vec::new(),
             is_downloading: false,
             download_rx: None,
+            is_checking_update: false,
+            update_check_rx: None,
+            available_update: None,
+            update_status_text: format!("Текущая версия: v{APP_VERSION}"),
+            is_updating_app: false,
+            app_update_rx: None,
+            running_before_scan: running,
+            strategy_before_scan: active_strategy.clone(),
             game_filter,
             gf_tcp,
             gf_udp,
@@ -192,6 +213,7 @@ impl ZapretApp {
             autostart,
             logs: Vec::new(),
             tray_icon,
+            tray_toggle_item: item_toggle,
             tray_toggle_id,
             tray_scan_id,
             tray_show_id,
@@ -211,6 +233,7 @@ impl ZapretApp {
             app.log("⚠ Папка zapret не найдена — автоматически скачиваю последний релиз с GitHub...");
             app.start_download_zapret();
         }
+        app.start_check_app_update(true);
         app
     }
 
@@ -278,10 +301,32 @@ impl ZapretApp {
         let now_running = is_winws_running();
         if now_running != self.running {
             self.running = now_running;
+            self.tray_toggle_item.set_text(if self.running {
+                "Выключить Запрет"
+            } else {
+                "Включить Запрет"
+            });
             if let Some(ref tray) = self.tray_icon {
                 let _ = tray.set_icon(Some(make_tray_rgba(self.running)));
             }
         }
+    }
+
+    fn refresh_dir_settings(&mut self) {
+        self.reload_strategies();
+        let (gf, tcp, udp) = self
+            .zapret_dir
+            .as_deref()
+            .map(get_game_filter)
+            .unwrap_or((GameFilterMode::Disabled, "1024-65535".into(), "1024-65535".into()));
+        self.game_filter = gf;
+        self.gf_tcp = tcp;
+        self.gf_udp = udp;
+        self.ipset_mode = self
+            .zapret_dir
+            .as_deref()
+            .map(get_ipset_mode)
+            .unwrap_or(IpsetMode::Loaded);
     }
 
     fn toggle_zapret(&mut self) {
@@ -334,6 +379,8 @@ impl ZapretApp {
         }
 
         self.is_scanning = true;
+        self.running_before_scan = self.running;
+        self.strategy_before_scan = self.active_strategy.clone();
         self.scan_progress = (0, self.strategies.len());
         self.scan_current_name.clear();
         self.scan_cancel.store(false, Ordering::Relaxed);
@@ -384,6 +431,41 @@ impl ZapretApp {
         });
     }
 
+    fn start_check_app_update(&mut self, silent: bool) {
+        if self.is_checking_update || self.is_updating_app {
+            return;
+        }
+        self.is_checking_update = true;
+        self.update_status_text = "Проверка обновлений на GitHub...".to_string();
+        if !silent {
+            self.log("🔎 Проверка обновлений Zapret Control на GitHub...");
+        }
+        let (tx, rx) = channel();
+        self.update_check_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = check_app_update();
+            let _ = tx.send(res);
+        });
+    }
+
+    fn start_apply_app_update(&mut self) {
+        if self.is_updating_app || self.is_scanning {
+            return;
+        }
+        let Some(info) = self.available_update.clone() else {
+            return;
+        };
+        self.is_updating_app = true;
+        self.update_status_text = format!("Скачивание и установка {}...", info.tag);
+        self.log(format!("⬇ Скачиваю обновление {} с GitHub...", info.tag));
+        let (tx, rx) = channel();
+        self.app_update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = download_and_apply_app_update(&info);
+            let _ = tx.send(res);
+        });
+    }
+
     fn poll_background(&mut self, ctx: &egui::Context) {
         // Poll scan events
         let scan_events: Vec<ScanEvent> = self
@@ -408,7 +490,10 @@ impl ZapretApp {
                         }
                         ctx.request_repaint();
                     }
-                    ScanEvent::Finished(sorted) => {
+                    ScanEvent::Finished {
+                        results: sorted,
+                        cancelled,
+                    } => {
                         self.is_scanning = false;
                         self.scan_rx = None;
                         // Preserve untested strategies if scan was cancelled early
@@ -441,7 +526,15 @@ impl ZapretApp {
                         }
                         self.config.save();
 
-                        if let Some(best) = sorted.iter().find(|r| r.passed > 0) {
+                        if cancelled {
+                            self.log("⏹ Сканирование отменено.");
+                            if self.running_before_scan {
+                                let prev = self.strategy_before_scan.clone();
+                                self.apply_strategy(&prev);
+                            } else {
+                                let _ = stop_zapret();
+                            }
+                        } else if let Some(best) = sorted.iter().find(|r| r.passed > 0) {
                             let ping_txt = best
                                 .avg_ping_ms
                                 .map(|m| format!("{m:.0} ms"))
@@ -513,7 +606,7 @@ impl ZapretApp {
                     self.config.zapret_dir = dir.display().to_string();
                     self.config.save();
                     self.zapret_dir = Some(dir.clone());
-                    self.reload_strategies();
+                    self.refresh_dir_settings();
                     self.log(format!("✅ zapret скачан и распакован: {}", dir.display()));
                     if self.config.auto_start_zapret && !self.running {
                         let strat = self.active_strategy.clone();
@@ -536,6 +629,72 @@ impl ZapretApp {
             }
         }
 
+        // Poll app update check
+        if let Some(ref rx) = self.update_check_rx {
+            match rx.try_recv() {
+                Ok(Ok(Some(info))) => {
+                    self.is_checking_update = false;
+                    self.update_check_rx = None;
+                    self.update_status_text = format!(
+                        "Доступна новая версия {} (установлена v{APP_VERSION})",
+                        info.tag
+                    );
+                    self.log(format!(
+                        "🎉 Вышло обновление Zapret Control: {} (установлена v{APP_VERSION})",
+                        info.tag
+                    ));
+                    self.available_update = Some(info);
+                    ctx.request_repaint();
+                }
+                Ok(Ok(None)) => {
+                    self.is_checking_update = false;
+                    self.update_check_rx = None;
+                    self.available_update = None;
+                    self.update_status_text = format!("Установлена последняя версия (v{APP_VERSION})");
+                    ctx.request_repaint();
+                }
+                Ok(Err(err)) => {
+                    self.is_checking_update = false;
+                    self.update_check_rx = None;
+                    self.update_status_text = format!("Ошибка проверки: {err}");
+                    self.log(format!("⚠ {err}"));
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.is_checking_update = false;
+                    self.update_check_rx = None;
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Poll app self-update download/install
+        if let Some(ref rx) = self.app_update_rx {
+            match rx.try_recv() {
+                Ok(Ok(_path)) => {
+                    self.is_updating_app = false;
+                    self.app_update_rx = None;
+                    self.log("✅ Обновление установлено, перезапуск...");
+                    self.allow_exit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Ok(Err(err)) => {
+                    self.is_updating_app = false;
+                    self.app_update_rx = None;
+                    self.update_status_text = format!("Ошибка обновления: {err}");
+                    self.log(format!("❌ {err}"));
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.is_updating_app = false;
+                    self.app_update_rx = None;
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         // Poll Tray Menu Events
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             if ev.id == self.tray_toggle_id {
@@ -548,6 +707,7 @@ impl ZapretApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             } else if ev.id == self.tray_exit_id {
+                self.scan_cancel.store(true, Ordering::Relaxed);
                 self.allow_exit = true;
                 let _ = stop_zapret();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -595,7 +755,7 @@ impl ZapretApp {
                     .color(Color32::from_rgb(248, 250, 252)),
             );
             ui.label(
-                RichText::new("DPI Bypass Control")
+                RichText::new(format!("DPI Bypass Control • v{APP_VERSION}"))
                     .size(11.5)
                     .color(Color32::from_rgb(148, 163, 184)),
             );
@@ -652,10 +812,132 @@ impl ZapretApp {
                 }
                 ui.add_space(4.0);
             }
+
+            let mut trigger_check = false;
+            let mut trigger_update = false;
+            let avail_tag = self.available_update.as_ref().map(|u| u.tag.clone());
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                ui.add_space(4.0);
+                if let Some(tag) = avail_tag {
+                    let upd_btn = egui::Button::new(
+                        RichText::new(if self.is_updating_app {
+                            "⏳ Обновление...".to_string()
+                        } else {
+                            format!("⬆ Обновить до {tag}")
+                        })
+                        .strong()
+                        .size(12.5)
+                        .color(Color32::from_rgb(2, 44, 34)),
+                    )
+                    .fill(Color32::from_rgb(52, 211, 153))
+                    .min_size(Vec2::new(180.0, 34.0));
+                    if ui
+                        .add_enabled(!self.is_updating_app && !self.is_scanning, upd_btn)
+                        .clicked()
+                    {
+                        trigger_update = true;
+                    }
+                } else {
+                    let chk_btn = egui::Button::new(
+                        RichText::new(if self.is_checking_update {
+                            "⏳ Проверка..."
+                        } else {
+                            "↻ Проверить обновы"
+                        })
+                        .size(12.0)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                    )
+                    .fill(Color32::from_rgb(30, 41, 59))
+                    .min_size(Vec2::new(180.0, 30.0));
+                    if ui
+                        .add_enabled(!self.is_checking_update && !self.is_updating_app, chk_btn)
+                        .clicked()
+                    {
+                        trigger_check = true;
+                    }
+                }
+            });
+            if trigger_update {
+                self.start_apply_app_update();
+            } else if trigger_check {
+                self.start_check_app_update(false);
+            }
         });
     }
 
     fn draw_dashboard(&mut self, ui: &mut egui::Ui) {
+        if let Some(info) = self.available_update.clone() {
+            let mut do_update = false;
+            egui::Frame::none()
+                .fill(Color32::from_rgb(16, 42, 36))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(16, 185, 129)))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(egui::Margin::symmetric(16.0, 10.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "🎉 Вышло обновление Zapret Control {} (у вас v{APP_VERSION})",
+                                    info.tag
+                                ))
+                                .strong()
+                                .size(14.0)
+                                .color(Color32::from_rgb(110, 231, 183)),
+                            );
+                            if !info.notes.is_empty() {
+                                let preview = info
+                                    .notes
+                                    .lines()
+                                    .find(|l| !l.trim().is_empty())
+                                    .unwrap_or("")
+                                    .trim();
+                                if !preview.is_empty() {
+                                    ui.label(
+                                        RichText::new(preview)
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(209, 250, 229)),
+                                    );
+                                }
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let upd_btn = egui::Button::new(
+                                RichText::new(if self.is_updating_app {
+                                    "⏳ Установка..."
+                                } else {
+                                    "⬇ Обновить сейчас"
+                                })
+                                .strong()
+                                .color(Color32::from_rgb(2, 44, 34)),
+                            )
+                            .fill(Color32::from_rgb(52, 211, 153))
+                            .min_size(Vec2::new(155.0, 34.0));
+                            if ui
+                                .add_enabled(!self.is_updating_app && !self.is_scanning, upd_btn)
+                                .clicked()
+                            {
+                                do_update = true;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(10.0);
+            if do_update {
+                self.start_apply_app_update();
+            }
+        }
+
+        if self.is_downloading {
+            Self::card_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new("⬇ Идёт скачивание zapret-discord-youtube с GitHub...")
+                        .color(Color32::from_rgb(129, 140, 248)),
+                );
+            });
+            ui.add_space(10.0);
+        }
+
         // Hero Power Card
         Self::card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -997,7 +1279,7 @@ impl ZapretApp {
                             self.config.zapret_dir = folder.display().to_string();
                             self.config.save();
                             self.zapret_dir = Some(folder);
-                            self.reload_strategies();
+                            self.refresh_dir_settings();
                             self.log("Папка zapret обновлена");
                         } else {
                             self.log("❌ В выбранной папке нет bin\\winws.exe");
@@ -1030,6 +1312,67 @@ impl ZapretApp {
                         Err(err) => self.log(format!("❌ {err}")),
                     }
                 }
+            }
+        });
+
+        ui.add_space(10.0);
+
+        Self::card_frame().show(ui, |ui| {
+            ui.label(
+                RichText::new("Обновление Zapret Control (GitHub)")
+                    .size(15.0)
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(&self.update_status_text)
+                    .size(12.5)
+                    .color(if self.available_update.is_some() {
+                        Color32::from_rgb(52, 211, 153)
+                    } else {
+                        Color32::from_rgb(148, 163, 184)
+                    }),
+            );
+            ui.add_space(8.0);
+            let mut do_check = false;
+            let mut do_update = false;
+            let avail_info = self.available_update.clone();
+            ui.horizontal(|ui| {
+                let chk_btn = egui::Button::new(if self.is_checking_update {
+                    "⏳ Проверка..."
+                } else {
+                    "↻ Проверить обновления"
+                });
+                if ui
+                    .add_enabled(!self.is_checking_update && !self.is_updating_app, chk_btn)
+                    .clicked()
+                {
+                    do_check = true;
+                }
+                if let Some(ref info) = avail_info {
+                    let upd_btn = egui::Button::new(
+                        RichText::new(if self.is_updating_app {
+                            "⏳ Установка..."
+                        } else {
+                            "⬇ Установить обновление и перезапустить"
+                        })
+                        .strong()
+                        .color(Color32::from_rgb(2, 44, 34)),
+                    )
+                    .fill(Color32::from_rgb(52, 211, 153));
+                    if ui
+                        .add_enabled(!self.is_updating_app && !self.is_scanning, upd_btn)
+                        .clicked()
+                    {
+                        do_update = true;
+                    }
+                    ui.hyperlink_to("Открыть на GitHub", &info.html_url);
+                }
+            });
+            if do_check {
+                self.start_check_app_update(false);
+            } else if do_update {
+                self.start_apply_app_update();
             }
         });
 
@@ -1096,6 +1439,7 @@ impl eframe::App for ZapretApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {
+                self.scan_cancel.store(true, Ordering::Relaxed);
                 let _ = stop_zapret();
             }
         }
@@ -1126,7 +1470,12 @@ impl eframe::App for ZapretApp {
                 Tab::Logs => self.draw_logs(ui),
             });
 
-        if self.is_scanning || self.is_pinging {
+        if self.is_scanning
+            || self.is_pinging
+            || self.is_downloading
+            || self.is_checking_update
+            || self.is_updating_app
+        {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else {
             ctx.request_repaint_after(Duration::from_millis(500));

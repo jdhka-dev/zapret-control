@@ -5,8 +5,9 @@ fn main() {
         res.set("FileDescription", "Zapret Control - DPI Bypass GUI");
         res.set("LegalCopyright", "Copyright (c) 2026 jdhka-dev (MIT)");
         res.set("OriginalFilename", "zapret-control.exe");
-        res.set_manifest(
-            r#"
+        if std::env::var("PROFILE").as_deref() == Ok("release") {
+            res.set_manifest(
+                r#"
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -17,7 +18,8 @@ fn main() {
   </trustInfo>
 </assembly>
 "#,
-        );
+            );
+        }
         res.compile().expect("failed to compile Windows resources");
     }
     println!("cargo:rerun-if-changed=build.rs");

@@ -1,6 +1,6 @@
 [package]
 name = "zapret-control"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 
 [dependencies]
@@ -14,6 +14,7 @@ sysinfo = "0.32"
 rfd = "0.15"
 chrono = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
 
 [build-dependencies]
 winresource = "0.1"
