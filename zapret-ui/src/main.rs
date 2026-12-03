@@ -9,17 +9,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use backend::{
-    benchmark_detailed, check_app_update, cleanup_old_self_update, download_and_apply_app_update,
-    download_latest_zapret, find_zapret_dir, get_game_filter, get_ipset_mode, has_winws_binary,
-    is_autostart_enabled, is_winws_running, list_strategies, load_quick_check_targets,
-    scan_all_strategies, set_autostart, set_game_filter, set_ipset_mode, start_zapret,
-    stop_zapret, update_ipset_list, AppConfig, AppUpdateInfo, CachedScanResult, GameFilterMode,
-    IpsetMode, ScanEvent, StrategyResult, StrategyStatus, APP_VERSION,
+    benchmark_detailed, check_app_update_fast, cleanup_old_self_update,
+    download_and_apply_app_update, download_latest_zapret, find_zapret_dir, get_game_filter,
+    get_ipset_mode, has_winws_binary, is_autostart_enabled, is_winws_running, list_strategies,
+    load_quick_check_targets, scan_all_strategies, set_autostart, set_game_filter, set_ipset_mode,
+    start_zapret, stop_zapret, update_ipset_list, AppConfig, AppUpdateInfo, CachedScanResult,
+    GameFilterMode, IpsetMode, ScanEvent, StrategyResult, StrategyStatus, UpdateCheckOutcome,
+    DISPLAY_VERSION,
 };
 use chrono::Local;
 use eframe::egui::{
-    self, Align, Color32, FontData, FontDefinitions, FontFamily, Frame, Layout,
-    Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+    self, Align, Color32, FontData, FontDefinitions, FontFamily, Frame, Id, Layout, Margin, Pos2,
+    Rect, RichText, Rounding, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon as TrayIconData, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -244,6 +245,64 @@ fn draw_power_glyph(painter: &egui::Painter, center: Pos2, radius: f32, color: C
     );
 }
 
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    let t = t.clamp(0.0, 1.0);
+    (a as f32 + (b as f32 - a as f32) * t).round() as u8
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        lerp_u8(a.r(), b.r(), t),
+        lerp_u8(a.g(), b.g(), t),
+        lerp_u8(a.b(), b.b(), t),
+        lerp_u8(a.a(), b.a(), t),
+    )
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+fn draw_spinner(painter: &egui::Painter, center: Pos2, radius: f32, time: f32, color: Color32) {
+    let angle_start = time * 5.2;
+    let arc_len = std::f32::consts::PI * 1.35;
+    let steps = 16usize;
+    let pts: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let a = angle_start + (i as f32 / steps as f32) * arc_len;
+            Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, color)));
+}
+
+fn draw_wave_activity(painter: &egui::Painter, rect: Rect, time: f32, activity: f32, color: Color32) {
+    let bars = 10usize;
+    let bar_w = 3.0_f32;
+    let gap = 4.0_f32;
+    let total_w = bars as f32 * bar_w + (bars - 1) as f32 * gap;
+    let start_x = rect.center().x - total_w * 0.5;
+    for i in 0..bars {
+        let phase = time * 4.5 - i as f32 * 0.55;
+        let wave = (phase.sin() * 0.5 + 0.5) * 0.7 + 0.3;
+        let h = (2.5 + wave * (rect.height() - 4.0) * activity).max(2.5);
+        let x = start_x + i as f32 * (bar_w + gap);
+        let y = rect.bottom() - h;
+        let col = Color32::from_rgba_unmultiplied(
+            color.r(),
+            color.g(),
+            color.b(),
+            (90.0 + 145.0 * activity * wave) as u8,
+        );
+        painter.rect_filled(
+            Rect::from_min_size(Pos2::new(x, y), Vec2::new(bar_w, h)),
+            1.5,
+            col,
+        );
+    }
+}
+
 fn badge_pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, border: Color32) {
     Frame::none()
         .fill(bg)
@@ -262,6 +321,10 @@ struct ZapretApp {
     running: bool,
     active_strategy: String,
     last_status_check: Instant,
+    tab_anim_start: Instant,
+    tab_slide_dir: f32,
+    ping_anim_start: Option<Instant>,
+    last_interaction: Instant,
     logo_tex: Option<TextureHandle>,
 
     // Strategies & Scan
@@ -285,7 +348,9 @@ struct ZapretApp {
 
     // App self-updater
     is_checking_update: bool,
-    update_check_rx: Option<Receiver<Result<Option<AppUpdateInfo>, String>>>,
+    update_check_silent: bool,
+    last_update_check: Instant,
+    update_check_rx: Option<Receiver<Result<UpdateCheckOutcome, String>>>,
     available_update: Option<AppUpdateInfo>,
     update_status_text: String,
     is_updating_app: bool,
@@ -378,6 +443,10 @@ impl ZapretApp {
             running,
             active_strategy: active_strategy.clone(),
             last_status_check: Instant::now(),
+            tab_anim_start: Instant::now() - Duration::from_secs(1),
+            tab_slide_dir: 1.0,
+            ping_anim_start: None,
+            last_interaction: Instant::now(),
             logo_tex,
             strategies: Vec::new(),
             strategy_filter: String::new(),
@@ -393,9 +462,11 @@ impl ZapretApp {
             is_downloading: false,
             download_rx: None,
             is_checking_update: false,
+            update_check_silent: true,
+            last_update_check: Instant::now(),
             update_check_rx: None,
             available_update: None,
-            update_status_text: format!("Текущая версия: v{APP_VERSION}"),
+            update_status_text: format!("Текущая версия: v{DISPLAY_VERSION}"),
             is_updating_app: false,
             app_update_rx: None,
             running_before_scan: running,
@@ -463,6 +534,21 @@ impl ZapretApp {
         visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_INDIGO_LT);
         style.visuals = visuals;
         ctx.set_style(style);
+    }
+
+    fn switch_tab(&mut self, next: Tab) {
+        if self.tab != next {
+            let ord = |t: Tab| match t {
+                Tab::Dashboard => 0,
+                Tab::Strategies => 1,
+                Tab::Settings => 2,
+                Tab::Logs => 3,
+            };
+            self.tab_slide_dir = if ord(next) > ord(self.tab) { 1.0 } else { -1.0 };
+            self.tab = next;
+            self.tab_anim_start = Instant::now();
+            self.last_interaction = Instant::now();
+        }
     }
 
     fn log(&mut self, msg: impl Into<String>) {
@@ -598,7 +684,7 @@ impl ZapretApp {
         let cancel = self.scan_cancel.clone();
         let (tx, rx) = channel();
         self.scan_rx = Some(rx);
-        self.tab = Tab::Strategies;
+        self.switch_tab(Tab::Strategies);
         self.log(format!(
             "⚡ Запущен скан {} стратегий на самый быстрый путь...",
             self.strategies.len()
@@ -647,14 +733,17 @@ impl ZapretApp {
             return;
         }
         self.is_checking_update = true;
-        self.update_status_text = "Проверка обновлений на GitHub...".to_string();
+        self.update_check_silent = silent;
+        self.last_update_check = Instant::now();
         if !silent {
+            self.update_status_text = "Проверка обновлений на GitHub...".to_string();
             self.log("🔎 Проверка обновлений Zapret Control на GitHub...");
         }
+        let known_tag = self.available_update.as_ref().map(|u| u.tag.clone());
         let (tx, rx) = channel();
         self.update_check_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = check_app_update();
+            let res = check_app_update_fast(known_tag.as_deref());
             let _ = tx.send(res);
         });
     }
@@ -780,6 +869,8 @@ impl ZapretApp {
                     };
                     self.last_ping_summary = format!("{passed}/{total} серверов • {ping_str}");
                     self.last_ping_details = details.clone();
+                    self.ping_anim_start = Some(Instant::now());
+                    self.last_interaction = Instant::now();
                     let breakdown: Vec<String> = details
                         .iter()
                         .map(|(name, ms)| match ms {
@@ -837,41 +928,62 @@ impl ZapretApp {
 
         if let Some(ref rx) = self.update_check_rx {
             match rx.try_recv() {
-                Ok(Ok(Some(info))) => {
+                Ok(Ok(UpdateCheckOutcome::Found(info))) => {
                     self.is_checking_update = false;
                     self.update_check_rx = None;
+                    self.last_update_check = Instant::now();
                     self.update_status_text = format!(
-                        "Доступна новая версия {} (установлена v{APP_VERSION})",
+                        "Доступна новая версия {} (установлена v{DISPLAY_VERSION})",
                         info.tag
                     );
                     self.log(format!(
-                        "🎉 Вышло обновление Zapret Control: {} (установлена v{APP_VERSION})",
+                        "🎉 Вышло обновление Zapret Control: {} (установлена v{DISPLAY_VERSION})",
                         info.tag
                     ));
                     self.available_update = Some(info);
+                    self.last_interaction = Instant::now();
                     ctx.request_repaint();
                 }
-                Ok(Ok(None)) => {
+                Ok(Ok(UpdateCheckOutcome::AlreadyNotified)) => {
                     self.is_checking_update = false;
                     self.update_check_rx = None;
+                    self.last_update_check = Instant::now();
+                }
+                Ok(Ok(UpdateCheckOutcome::UpToDate)) => {
+                    self.is_checking_update = false;
+                    self.update_check_rx = None;
+                    self.last_update_check = Instant::now();
                     self.available_update = None;
-                    self.update_status_text = format!("Установлена последняя версия (v{APP_VERSION})");
+                    self.update_status_text = format!(
+                        "Установлена последняя версия (v{DISPLAY_VERSION}) • автопроверка каждые 10 сек"
+                    );
                     ctx.request_repaint();
                 }
                 Ok(Err(err)) => {
                     self.is_checking_update = false;
                     self.update_check_rx = None;
-                    self.update_status_text = format!("Ошибка проверки: {err}");
-                    self.log(format!("⚠ {err}"));
-                    ctx.request_repaint();
+                    self.last_update_check = Instant::now();
+                    if !self.update_check_silent {
+                        self.update_status_text = format!("Ошибка проверки: {err}");
+                        self.log(format!("⚠ {err}"));
+                        ctx.request_repaint();
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.is_checking_update = false;
                     self.update_check_rx = None;
+                    self.last_update_check = Instant::now();
                     ctx.request_repaint();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
+        }
+
+        if !self.is_checking_update
+            && !self.is_updating_app
+            && self.last_update_check.elapsed() >= Duration::from_secs(10)
+        {
+            self.start_check_app_update(true);
         }
 
         if let Some(ref rx) = self.app_update_rx {
@@ -945,53 +1057,52 @@ impl ZapretApp {
             .inner_margin(Margin::same(18.0))
     }
 
-    fn draw_nav_item(&mut self, ui: &mut Ui, target: Tab, label: &str, count_badge: Option<usize>) {
+    fn draw_nav_item(
+        &mut self,
+        ui: &mut Ui,
+        target: Tab,
+        label: &str,
+        count_badge: Option<usize>,
+        draw_bg: bool,
+    ) {
         let selected = self.tab == target;
         let width = ui.available_width();
         let height = 40.0;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
 
         let hovered = resp.hovered();
-        let bg = if selected {
-            Color32::from_rgba_unmultiplied(99, 102, 241, 34)
-        } else if hovered {
-            Color32::from_rgba_unmultiplied(51, 65, 85, 80)
-        } else {
-            Color32::TRANSPARENT
-        };
-        let border = if selected {
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(129, 140, 248, 120))
-        } else {
-            Stroke::NONE
-        };
+        let hover_t = ui
+            .ctx()
+            .animate_bool_with_time(Id::new(("nav_hover", label)), hovered, 0.14);
 
         let painter = ui.painter();
-        painter.rect(rect, 10.0, bg, border);
-
-        if selected {
-            let bar = Rect::from_min_size(
-                Pos2::new(rect.left() + 3.0, rect.top() + 8.0),
-                Vec2::new(3.0, rect.height() - 16.0),
+        if draw_bg && hover_t > 0.01 && !selected {
+            painter.rect_filled(
+                rect,
+                10.0,
+                Color32::from_rgba_unmultiplied(51, 65, 85, (75.0 * hover_t) as u8),
             );
-            painter.rect_filled(bar, 2.0, ACCENT_INDIGO_LT);
         }
 
         let fg = if selected {
             TEXT_PRIMARY
-        } else if hovered {
-            Color32::from_rgb(226, 232, 240)
         } else {
-            TEXT_SECONDARY
+            lerp_color(TEXT_SECONDARY, Color32::from_rgb(226, 232, 240), hover_t)
         };
 
         let icon_rect = Rect::from_min_size(
-            Pos2::new(rect.left() + 14.0, rect.center().y - 9.0),
+            Pos2::new(rect.left() + 14.0 + hover_t * 2.0, rect.center().y - 9.0),
             Vec2::splat(18.0),
         );
-        draw_nav_vector_icon(painter, icon_rect, target, if selected { ACCENT_INDIGO_LT } else { fg });
+        draw_nav_vector_icon(
+            painter,
+            icon_rect,
+            target,
+            if selected { ACCENT_INDIGO_LT } else { fg },
+        );
 
         painter.text(
-            Pos2::new(rect.left() + 42.0, rect.center().y),
+            Pos2::new(rect.left() + 42.0 + hover_t * 2.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
             egui::FontId::proportional(13.5),
@@ -1023,7 +1134,7 @@ impl ZapretApp {
         }
 
         if resp.clicked() {
-            self.tab = target;
+            self.switch_tab(target);
         }
     }
 
@@ -1047,7 +1158,7 @@ impl ZapretApp {
                                 .color(ACCENT_INDIGO_LT),
                         );
                         ui.label(
-                            RichText::new(format!("v{APP_VERSION}"))
+                            RichText::new(format!("v{DISPLAY_VERSION}"))
                                 .size(11.0)
                                 .color(TEXT_MUTED),
                         );
@@ -1057,27 +1168,26 @@ impl ZapretApp {
 
             ui.add_space(12.0);
 
-            // Animated status card in sidebar
+            // Animated radar status card in sidebar
             let time = ui.ctx().input(|i| i.time as f32);
-            let pulse = (time * 3.0).sin() * 0.5 + 0.5;
+            let active_t = ui
+                .ctx()
+                .animate_bool_with_time(Id::new("sb_active"), self.running, 0.30);
             let (status_col, bg_tint, status_txt) = if self.is_scanning {
                 (
                     ACCENT_INDIGO_LT,
-                    Color32::from_rgba_unmultiplied(99, 102, 241, 24),
+                    Color32::from_rgba_unmultiplied(99, 102, 241, 26),
                     "СКАНИРОВАНИЕ",
                 )
-            } else if self.running {
-                (
-                    ACCENT_EMERALD_LT,
-                    Color32::from_rgba_unmultiplied(16, 185, 129, 24),
-                    "ОБХОД АКТИВЕН",
-                )
             } else {
-                (
-                    ACCENT_ROSE,
+                let c = lerp_color(ACCENT_ROSE, ACCENT_EMERALD_LT, active_t);
+                let bg = lerp_color(
                     Color32::from_rgba_unmultiplied(239, 68, 68, 18),
-                    "ОТКЛЮЧЁН",
-                )
+                    Color32::from_rgba_unmultiplied(16, 185, 129, 26),
+                    active_t,
+                );
+                let lbl = if self.running { "ОБХОД АКТИВЕН" } else { "ОТКЛЮЧЁН" };
+                (c, bg, lbl)
             };
 
             Frame::none()
@@ -1090,22 +1200,34 @@ impl ZapretApp {
                 .inner_margin(Margin::symmetric(12.0, 9.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                         let p = ui.painter();
-                        if self.running || self.is_scanning {
-                            let halo_alpha = (35.0 + pulse * 55.0) as u8;
-                            p.circle_filled(
-                                dot_rect.center(),
-                                6.5,
-                                Color32::from_rgba_unmultiplied(
-                                    status_col.r(),
-                                    status_col.g(),
-                                    status_col.b(),
-                                    halo_alpha,
-                                ),
-                            );
+                        if self.is_scanning {
+                            draw_spinner(p, dot_rect.center(), 6.0, time, ACCENT_INDIGO_LT);
+                        } else if self.running {
+                            // Double sonar ripple
+                            for phase_off in [0.0_f32, 0.5_f32] {
+                                let wave = (time * 0.9 + phase_off).fract();
+                                let r = 4.0 + wave * 6.5;
+                                let alpha = ((1.0 - wave) * 110.0) as u8;
+                                p.circle_stroke(
+                                    dot_rect.center(),
+                                    r,
+                                    Stroke::new(
+                                        1.2_f32,
+                                        Color32::from_rgba_unmultiplied(
+                                            status_col.r(),
+                                            status_col.g(),
+                                            status_col.b(),
+                                            alpha,
+                                        ),
+                                    ),
+                                );
+                            }
+                            p.circle_filled(dot_rect.center(), 4.0, status_col);
+                        } else {
+                            p.circle_filled(dot_rect.center(), 4.0, status_col);
                         }
-                        p.circle_filled(dot_rect.center(), 4.0, status_col);
                         ui.label(RichText::new(status_txt).color(status_col).strong().size(12.0));
                     });
                     if self.running || self.is_scanning {
@@ -1127,10 +1249,42 @@ impl ZapretApp {
             ui.label(RichText::new("МЕНЮ").size(10.5).strong().color(TEXT_MUTED));
             ui.add_space(2.0);
 
-            self.draw_nav_item(ui, Tab::Dashboard, "Главная", None);
-            self.draw_nav_item(ui, Tab::Strategies, "Стратегии и скан", Some(self.strategies.len()));
-            self.draw_nav_item(ui, Tab::Settings, "Настройки", None);
-            self.draw_nav_item(ui, Tab::Logs, "Журнал событий", Some(self.logs.len()));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let nav_top = ui.cursor().min;
+                let nav_w = ui.available_width();
+                let active_idx = match self.tab {
+                    Tab::Dashboard => 0,
+                    Tab::Strategies => 1,
+                    Tab::Settings => 2,
+                    Tab::Logs => 3,
+                };
+                let target_y = nav_top.y + (active_idx as f32) * 46.0;
+                let glider_y = ui
+                    .ctx()
+                    .animate_value_with_time(Id::new("nav_glider_y"), target_y, 0.20);
+                let glider_rect = Rect::from_min_size(
+                    Pos2::new(nav_top.x, glider_y),
+                    Vec2::new(nav_w, 40.0),
+                );
+                let p = ui.painter();
+                p.rect(
+                    glider_rect,
+                    10.0,
+                    Color32::from_rgba_unmultiplied(99, 102, 241, 36),
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(129, 140, 248, 125)),
+                );
+                let bar = Rect::from_min_size(
+                    Pos2::new(glider_rect.left() + 3.0, glider_rect.top() + 8.0),
+                    Vec2::new(3.0, glider_rect.height() - 16.0),
+                );
+                p.rect_filled(bar, 2.0, ACCENT_INDIGO_LT);
+
+                self.draw_nav_item(ui, Tab::Dashboard, "Главная", None, true);
+                self.draw_nav_item(ui, Tab::Strategies, "Стратегии и скан", Some(self.strategies.len()), true);
+                self.draw_nav_item(ui, Tab::Settings, "Настройки", None, true);
+                self.draw_nav_item(ui, Tab::Logs, "Журнал событий", Some(self.logs.len()), true);
+            });
 
             let mut trigger_check = false;
             let mut trigger_update = false;
@@ -1158,8 +1312,9 @@ impl ZapretApp {
                         trigger_update = true;
                     }
                 } else {
+                    let manual_check = self.is_checking_update && !self.update_check_silent;
                     let chk_btn = egui::Button::new(
-                        RichText::new(if self.is_checking_update {
+                        RichText::new(if manual_check {
                             "Проверка обновлений..."
                         } else {
                             "Проверить обновления"
@@ -1172,7 +1327,7 @@ impl ZapretApp {
                     .rounding(Rounding::same(10.0))
                     .min_size(Vec2::new(ui.available_width(), 32.0));
                     if ui
-                        .add_enabled(!self.is_checking_update && !self.is_updating_app, chk_btn)
+                        .add_enabled(!manual_check && !self.is_updating_app, chk_btn)
                         .clicked()
                     {
                         trigger_check = true;
@@ -1193,42 +1348,42 @@ impl ZapretApp {
         let sense = if enabled { Sense::click() } else { Sense::hover() };
         let (rect, resp) = ui.allocate_exact_size(size, sense);
 
+        let ctx = ui.ctx();
+        let time = ctx.input(|i| i.time as f32);
+        let active_t = ctx.animate_bool_with_time(Id::new("pwr_on"), self.running, 0.30);
         let hovered = resp.hovered() && enabled;
-        let (fill, stroke_col, text_col, label) = if self.running {
-            (
-                if hovered {
-                    Color32::from_rgb(248, 86, 86)
-                } else {
-                    ACCENT_ROSE
-                },
-                Color32::from_rgb(254, 148, 148),
-                Color32::WHITE,
-                "ВЫКЛЮЧИТЬ ЗАПРЕТ",
-            )
+        let hover_t = ctx.animate_bool_with_time(Id::new("pwr_hover"), hovered, 0.15);
+        let press_t = ctx.animate_bool_with_time(Id::new("pwr_press"), resp.is_pointer_button_down_on(), 0.08);
+
+        let base_fill = lerp_color(ACCENT_EMERALD, ACCENT_ROSE, active_t);
+        let hover_fill = lerp_color(ACCENT_EMERALD_LT, Color32::from_rgb(248, 86, 86), active_t);
+        let fill = lerp_color(base_fill, hover_fill, hover_t);
+        let stroke_col = lerp_color(
+            Color32::from_rgb(110, 231, 183),
+            Color32::from_rgb(254, 148, 148),
+            active_t,
+        );
+        let text_col = lerp_color(ACCENT_EMERALD_DARK, Color32::WHITE, active_t);
+        let label = if self.running {
+            "ВЫКЛЮЧИТЬ ЗАПРЕТ"
         } else {
-            (
-                if hovered {
-                    ACCENT_EMERALD_LT
-                } else {
-                    ACCENT_EMERALD
-                },
-                Color32::from_rgb(110, 231, 183),
-                ACCENT_EMERALD_DARK,
-                "ВКЛЮЧИТЬ ЗАПРЕТ",
-            )
+            "ВКЛЮЧИТЬ ЗАПРЕТ"
         };
 
+        let draw_rect = rect.shrink(press_t * 1.5);
         let p = ui.painter();
-        if hovered || self.running {
-            let glow_rect = rect.expand(3.0);
+        let breath = (time * 2.4).sin() * 0.5 + 0.5;
+        let glow_alpha = (hover_t * 42.0 + active_t * (22.0 + breath * 22.0)) as u8;
+        if glow_alpha > 0 {
+            let glow_rect = draw_rect.expand(2.5 + hover_t * 2.0 + active_t * breath * 1.8);
             p.rect_filled(
                 glow_rect,
                 16.0,
-                Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), 36),
+                Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), glow_alpha),
             );
         }
         p.rect(
-            rect,
+            draw_rect,
             13.0,
             if enabled {
                 fill
@@ -1238,10 +1393,10 @@ impl ZapretApp {
             Stroke::new(1.0_f32, stroke_col),
         );
 
-        let glyph_center = Pos2::new(rect.left() + 26.0, rect.center().y);
+        let glyph_center = Pos2::new(draw_rect.left() + 26.0, draw_rect.center().y);
         draw_power_glyph(p, glyph_center, 8.0, text_col);
         p.text(
-            Pos2::new(rect.left() + 45.0, rect.center().y),
+            Pos2::new(draw_rect.left() + 45.0, draw_rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
             egui::FontId::proportional(13.5),
@@ -1264,7 +1419,7 @@ impl ZapretApp {
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "Доступно обновление Zapret Control {} (текущая v{APP_VERSION})",
+                                    "Доступно обновление Zapret Control {} (текущая v{DISPLAY_VERSION})",
                                     info.tag
                                 ))
                                 .strong()
@@ -1331,20 +1486,21 @@ impl ZapretApp {
             ui.add_space(10.0);
         }
 
-        // Hero Control Card
-        let hero_stroke = if self.running {
-            Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(16, 185, 129, 130))
-        } else {
-            Stroke::new(1.0_f32, BORDER_SUBTLE)
-        };
-        let hero_fill = if self.running {
-            Color32::from_rgb(14, 26, 36)
-        } else {
-            BG_CARD
-        };
+        // Animated Hero Control Card
+        let time = ui.ctx().input(|i| i.time as f32);
+        let hero_t = ui
+            .ctx()
+            .animate_bool_with_time(Id::new("hero_card_active"), self.running, 0.34);
+        let hero_stroke_col = lerp_color(
+            BORDER_SUBTLE,
+            Color32::from_rgba_unmultiplied(16, 185, 129, 145),
+            hero_t,
+        );
+        let hero_fill = lerp_color(BG_CARD, Color32::from_rgb(14, 27, 37), hero_t);
+
         Frame::none()
             .fill(hero_fill)
-            .stroke(hero_stroke)
+            .stroke(Stroke::new(1.0_f32 + 0.3 * hero_t, hero_stroke_col))
             .rounding(Rounding::same(15.0))
             .inner_margin(Margin::same(20.0))
             .show(ui, |ui| {
@@ -1370,6 +1526,10 @@ impl ZapretApp {
                             }
                             let engine = detect_engine_label(self.zapret_dir.as_deref());
                             badge_pill(ui, engine, ACCENT_INDIGO_LT, BG_CARD_ALT, BORDER_SUBTLE);
+                            if hero_t > 0.02 {
+                                let (wave_rect, _) = ui.allocate_exact_size(Vec2::new(72.0, 20.0), Sense::hover());
+                                draw_wave_activity(ui.painter(), wave_rect, time, hero_t, ACCENT_EMERALD_LT);
+                            }
                         });
 
                         ui.add_space(6.0);
@@ -1529,35 +1689,65 @@ impl ZapretApp {
                     });
                 });
                 ui.add_space(6.0);
-                if self.last_ping_details.is_empty() {
+                if self.is_pinging {
+                    ui.horizontal(|ui| {
+                        let (sp_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                        draw_spinner(ui.painter(), sp_rect.center(), 6.5, time, ACCENT_INDIGO_LT);
+                        ui.label(
+                            RichText::new("Измеряю отклик Discord, YouTube и Cloudflare...")
+                                .size(12.5)
+                                .color(ACCENT_INDIGO_LT),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    let bar_rect = ui.allocate_space(Vec2::new(ui.available_width(), 5.0)).1;
+                    let p = ui.painter();
+                    p.rect_filled(bar_rect, 2.5, BG_TRACK);
+                    let sweep = (time * 1.1).fract();
+                    let w = bar_rect.width() * 0.34;
+                    let sx = bar_rect.left() - w + (bar_rect.width() + w) * sweep;
+                    let pill = Rect::from_min_size(Pos2::new(sx, bar_rect.top()), Vec2::new(w, 5.0))
+                        .intersect(bar_rect);
+                    p.rect_filled(pill, 2.5, ACCENT_INDIGO_LT);
+                } else if self.last_ping_details.is_empty() {
                     ui.label(
                         RichText::new("Нажмите «Проверить пинг», чтобы измерить задержку до Discord, YouTube и Cloudflare на текущей стратегии.")
                             .size(12.5)
                             .color(TEXT_SECONDARY),
                     );
                 } else {
+                    let ping_elapsed = self
+                        .ping_anim_start
+                        .map(|t| t.elapsed().as_secs_f32())
+                        .unwrap_or(1.0);
                     ui.horizontal_wrapped(|ui| {
-                        for (name, ms) in &self.last_ping_details {
-                            let (txt, col, bg) = match ms {
-                                Some(v) => {
-                                    let c = if *v < 220.0 {
-                                        ACCENT_EMERALD_LT
-                                    } else {
-                                        ACCENT_AMBER
-                                    };
-                                    (
-                                        format!("{name}: {v:.0} ms"),
-                                        c,
-                                        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 20),
-                                    )
-                                }
-                                None => (
-                                    format!("{name}: недоступен"),
-                                    ACCENT_ROSE,
-                                    Color32::from_rgba_unmultiplied(239, 68, 68, 22),
-                                ),
-                            };
-                            badge_pill(ui, &txt, col, bg, BORDER_SUBTLE);
+                        for (idx, (name, ms)) in self.last_ping_details.iter().enumerate() {
+                            let delay = (idx as f32) * 0.045;
+                            let local_t = ((ping_elapsed - delay) / 0.22).clamp(0.0, 1.0);
+                            let ease = ease_out_cubic(local_t);
+                            ui.scope(|ui| {
+                                ui.set_opacity(ease);
+                                let (txt, col, bg) = match ms {
+                                    Some(v) => {
+                                        let c = if *v < 220.0 {
+                                            ACCENT_EMERALD_LT
+                                        } else {
+                                            ACCENT_AMBER
+                                        };
+                                        (
+                                            format!("{name}: {v:.0} ms"),
+                                            c,
+                                            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 20),
+                                        )
+                                    }
+                                    None => (
+                                        format!("{name}: недоступен"),
+                                        ACCENT_ROSE,
+                                        Color32::from_rgba_unmultiplied(239, 68, 68, 22),
+                                    ),
+                                };
+                                badge_pill(ui, &txt, col, bg, BORDER_SUBTLE);
+                            });
                         }
                     });
                 }
@@ -1576,7 +1766,7 @@ impl ZapretApp {
             );
             ui.add_space(10.0);
 
-            // Game Filter segmented control
+            // Game Filter gliding segmented control
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(
                     Vec2::new(105.0, 32.0),
@@ -1591,26 +1781,78 @@ impl ZapretApp {
                     .rounding(Rounding::same(10.0))
                     .inner_margin(Margin::same(3.0))
                     .show(ui, |ui| {
+                        let modes = [
+                            GameFilterMode::Disabled,
+                            GameFilterMode::All,
+                            GameFilterMode::Tcp,
+                            GameFilterMode::Udp,
+                        ];
+                        let pad = 12.0_f32;
+                        let gap = 4.0_f32;
+                        let font_id = egui::FontId::proportional(12.0);
+                        let widths: Vec<f32> = modes
+                            .iter()
+                            .map(|m| {
+                                ui.fonts(|f| {
+                                    f.layout_no_wrap(m.label().to_string(), font_id.clone(), TEXT_PRIMARY)
+                                        .size()
+                                        .x
+                                }) + pad * 2.0
+                            })
+                            .collect();
+                        let track_top = ui.cursor().min;
+                        let active_idx = modes
+                            .iter()
+                            .position(|&m| m == self.game_filter)
+                            .unwrap_or(0);
+                        let target_x = track_top.x
+                            + widths[..active_idx].iter().sum::<f32>()
+                            + (active_idx as f32) * gap;
+                        let target_w = widths[active_idx];
+                        let cur_x = ui
+                            .ctx()
+                            .animate_value_with_time(Id::new("gf_pill_x"), target_x, 0.20);
+                        let cur_w = ui
+                            .ctx()
+                            .animate_value_with_time(Id::new("gf_pill_w"), target_w, 0.20);
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(Pos2::new(cur_x, track_top.y), Vec2::new(cur_w, 26.0)),
+                            7.0,
+                            ACCENT_INDIGO,
+                        );
+
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            for mode in [
-                                GameFilterMode::Disabled,
-                                GameFilterMode::All,
-                                GameFilterMode::Tcp,
-                                GameFilterMode::Udp,
-                            ] {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for (idx, mode) in modes.into_iter().enumerate() {
                                 let active = self.game_filter == mode;
-                                let btn = egui::Button::new(
-                                    RichText::new(mode.label())
-                                        .size(12.0)
-                                        .color(if active { Color32::WHITE } else { TEXT_SECONDARY }),
-                                )
-                                .fill(if active { ACCENT_INDIGO } else { Color32::TRANSPARENT })
-                                .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(7.0))
-                                .min_size(Vec2::new(0.0, 26.0));
-                                if ui.add(btn).clicked() && !active {
+                                let (r, resp) = ui.allocate_exact_size(
+                                    Vec2::new(widths[idx], 26.0),
+                                    Sense::click(),
+                                );
+                                if resp.hovered() && !active {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        7.0,
+                                        Color32::from_rgba_unmultiplied(51, 65, 85, 75),
+                                    );
+                                }
+                                let col = if active {
+                                    Color32::WHITE
+                                } else if resp.hovered() {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_SECONDARY
+                                };
+                                ui.painter().text(
+                                    r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    mode.label(),
+                                    font_id.clone(),
+                                    col,
+                                );
+                                if resp.clicked() && !active {
                                     self.game_filter = mode;
+                                    self.last_interaction = Instant::now();
                                     if let Some(ref dir) = self.zapret_dir {
                                         set_game_filter(dir, mode, &self.gf_tcp, &self.gf_udp);
                                         self.log(format!("Game Filter: {}", mode.label()));
@@ -1627,7 +1869,7 @@ impl ZapretApp {
 
             ui.add_space(8.0);
 
-            // IPSet segmented control
+            // IPSet gliding segmented control
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(
                     Vec2::new(105.0, 32.0),
@@ -1642,20 +1884,72 @@ impl ZapretApp {
                     .rounding(Rounding::same(10.0))
                     .inner_margin(Margin::same(3.0))
                     .show(ui, |ui| {
+                        let modes = [IpsetMode::Loaded, IpsetMode::None, IpsetMode::Any];
+                        let pad = 12.0_f32;
+                        let gap = 4.0_f32;
+                        let font_id = egui::FontId::proportional(12.0);
+                        let widths: Vec<f32> = modes
+                            .iter()
+                            .map(|m| {
+                                ui.fonts(|f| {
+                                    f.layout_no_wrap(m.label().to_string(), font_id.clone(), TEXT_PRIMARY)
+                                        .size()
+                                        .x
+                                }) + pad * 2.0
+                            })
+                            .collect();
+                        let track_top = ui.cursor().min;
+                        let active_idx = modes
+                            .iter()
+                            .position(|&m| m == self.ipset_mode)
+                            .unwrap_or(0);
+                        let target_x = track_top.x
+                            + widths[..active_idx].iter().sum::<f32>()
+                            + (active_idx as f32) * gap;
+                        let target_w = widths[active_idx];
+                        let cur_x = ui
+                            .ctx()
+                            .animate_value_with_time(Id::new("ipset_pill_x"), target_x, 0.20);
+                        let cur_w = ui
+                            .ctx()
+                            .animate_value_with_time(Id::new("ipset_pill_w"), target_w, 0.20);
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(Pos2::new(cur_x, track_top.y), Vec2::new(cur_w, 26.0)),
+                            7.0,
+                            ACCENT_INDIGO,
+                        );
+
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            for mode in [IpsetMode::Loaded, IpsetMode::None, IpsetMode::Any] {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for (idx, mode) in modes.into_iter().enumerate() {
                                 let active = self.ipset_mode == mode;
-                                let btn = egui::Button::new(
-                                    RichText::new(mode.label())
-                                        .size(12.0)
-                                        .color(if active { Color32::WHITE } else { TEXT_SECONDARY }),
-                                )
-                                .fill(if active { ACCENT_INDIGO } else { Color32::TRANSPARENT })
-                                .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(7.0))
-                                .min_size(Vec2::new(0.0, 26.0));
-                                if ui.add(btn).clicked() && !active {
+                                let (r, resp) = ui.allocate_exact_size(
+                                    Vec2::new(widths[idx], 26.0),
+                                    Sense::click(),
+                                );
+                                if resp.hovered() && !active {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        7.0,
+                                        Color32::from_rgba_unmultiplied(51, 65, 85, 75),
+                                    );
+                                }
+                                let col = if active {
+                                    Color32::WHITE
+                                } else if resp.hovered() {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_SECONDARY
+                                };
+                                ui.painter().text(
+                                    r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    mode.label(),
+                                    font_id.clone(),
+                                    col,
+                                );
+                                if resp.clicked() && !active {
+                                    self.last_interaction = Instant::now();
                                     if let Some(ref dir) = self.zapret_dir {
                                         match set_ipset_mode(dir, mode) {
                                             Ok(msg) => {
@@ -1747,9 +2041,12 @@ impl ZapretApp {
             if self.is_scanning {
                 ui.add_space(10.0);
                 let (cur, tot) = self.scan_progress;
-                let frac = if tot > 0 { cur as f32 / tot as f32 } else { 0.0 };
+                let raw_frac = if tot > 0 { cur as f32 / tot as f32 } else { 0.0 };
+                let smooth_frac = ui
+                    .ctx()
+                    .animate_value_with_time(Id::new("scan_prog_bar"), raw_frac, 0.18);
                 ui.add(
-                    egui::ProgressBar::new(frac)
+                    egui::ProgressBar::new(smooth_frac)
                         .fill(ACCENT_INDIGO)
                         .show_percentage()
                         .text(format!("Проверка {cur}/{tot}: {}", self.scan_current_name)),
@@ -1760,6 +2057,7 @@ impl ZapretApp {
         ui.add_space(10.0);
 
         let filter_q = self.strategy_filter.trim().to_ascii_lowercase();
+        let time = ui.ctx().input(|i| i.time as f32);
         let mut to_apply: Option<String> = None;
 
         Self::card_frame().show(ui, |ui| {
@@ -1772,18 +2070,43 @@ impl ZapretApp {
                             continue;
                         }
                         let is_active = self.running && self.active_strategy == item.name;
+                        let is_testing = item.status == StrategyStatus::Testing;
                         let is_best = idx == 0 && item.passed > 0 && filter_q.is_empty();
 
-                        let (row_bg, row_stroke) = if is_active {
+                        let row_id = Id::new(("strat_row_hover", &item.name));
+                        let prev_hover = ui.ctx().memory(|m| m.data.get_temp::<bool>(row_id).unwrap_or(false));
+                        let hover_t = ui.ctx().animate_bool_with_time(row_id, prev_hover, 0.14);
+
+                        let (base_bg, base_stroke) = if is_active {
                             (
                                 Color32::from_rgba_unmultiplied(16, 185, 129, 24),
-                                Stroke::new(1.0_f32, ACCENT_EMERALD),
+                                ACCENT_EMERALD,
+                            )
+                        } else if is_testing {
+                            let pulse = (time * 5.0).sin() * 0.5 + 0.5;
+                            (
+                                Color32::from_rgba_unmultiplied(99, 102, 241, (20.0 + pulse * 20.0) as u8),
+                                lerp_color(ACCENT_INDIGO, ACCENT_INDIGO_LT, pulse),
                             )
                         } else {
-                            (BG_CARD_ALT, Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            (BG_CARD_ALT, BORDER_SUBTLE)
                         };
 
-                        Frame::none()
+                        let row_bg = if is_active || is_testing {
+                            base_bg
+                        } else {
+                            lerp_color(base_bg, Color32::from_rgb(30, 42, 66), hover_t)
+                        };
+                        let row_stroke = Stroke::new(
+                            1.0_f32,
+                            if is_active || is_testing {
+                                base_stroke
+                            } else {
+                                lerp_color(base_stroke, BORDER_BRIGHT, hover_t)
+                            },
+                        );
+
+                        let frame_resp = Frame::none()
                             .fill(row_bg)
                             .stroke(row_stroke)
                             .rounding(Rounding::same(10.0))
@@ -1809,6 +2132,8 @@ impl ZapretApp {
                                                     .strong()
                                                     .color(if is_active {
                                                         ACCENT_EMERALD_LT
+                                                    } else if is_testing {
+                                                        ACCENT_INDIGO_LT
                                                     } else {
                                                         TEXT_PRIMARY
                                                     }),
@@ -1824,12 +2149,33 @@ impl ZapretApp {
                                         StrategyStatus::Failed => ("Нет ответа", ACCENT_ROSE),
                                         StrategyStatus::Error => ("Ошибка", ACCENT_ROSE),
                                     };
-                                    let st_lbl = ui.add_sized(
-                                        Vec2::new(100.0, 22.0),
-                                        egui::Label::new(
-                                            RichText::new(st_txt).size(12.0).strong().color(st_col),
-                                        ),
-                                    );
+                                    let st_lbl = ui
+                                        .allocate_ui_with_layout(
+                                            Vec2::new(100.0, 22.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                if is_testing {
+                                                    let (sr, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(14.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    draw_spinner(
+                                                        ui.painter(),
+                                                        sr.center(),
+                                                        5.0,
+                                                        time,
+                                                        ACCENT_INDIGO_LT,
+                                                    );
+                                                }
+                                                ui.label(
+                                                    RichText::new(st_txt)
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(st_col),
+                                                );
+                                            },
+                                        )
+                                        .response;
                                     if !item.error_msg.is_empty() {
                                         st_lbl.on_hover_text(&item.error_msg);
                                     }
@@ -1879,6 +2225,9 @@ impl ZapretApp {
                                     });
                                 });
                             });
+
+                        let is_hovered = frame_resp.response.hovered() || ui.rect_contains_pointer(frame_resp.response.rect);
+                        ui.ctx().memory_mut(|m| m.data.insert_temp(row_id, is_hovered));
                     }
                 });
         });
@@ -1977,7 +2326,7 @@ impl ZapretApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             badge_pill(
                                 ui,
-                                &format!("v{APP_VERSION}"),
+                                &format!("v{DISPLAY_VERSION}"),
                                 ACCENT_EMERALD_LT,
                                 BG_CARD_ALT,
                                 BORDER_SUBTLE,
@@ -1999,13 +2348,14 @@ impl ZapretApp {
                     let mut do_update = false;
                     let avail_info = self.available_update.clone();
                     ui.horizontal_wrapped(|ui| {
-                        let chk_btn = egui::Button::new(if self.is_checking_update {
+                        let manual_check = self.is_checking_update && !self.update_check_silent;
+                        let chk_btn = egui::Button::new(if manual_check {
                             "Проверка..."
                         } else {
                             "Проверить обновления"
                         });
                         if ui
-                            .add_enabled(!self.is_checking_update && !self.is_updating_app, chk_btn)
+                            .add_enabled(!manual_check && !self.is_updating_app, chk_btn)
                             .clicked()
                         {
                             do_check = true;
@@ -2173,29 +2523,54 @@ impl eframe::App for ZapretApp {
                 self.draw_sidebar(ui);
             });
 
+        let tab_t = (self.tab_anim_start.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+        let tab_ease = ease_out_cubic(tab_t);
+        let is_tab_animating = tab_t < 1.0;
+
         egui::CentralPanel::default()
             .frame(
                 Frame::none()
                     .fill(BG_CANVAS)
                     .inner_margin(Margin::same(18.0)),
             )
-            .show(ctx, |ui| match self.tab {
-                Tab::Dashboard => self.draw_dashboard(ui),
-                Tab::Strategies => self.draw_strategies(ui),
-                Tab::Settings => self.draw_settings(ui),
-                Tab::Logs => self.draw_logs(ui),
+            .show(ctx, |ui| {
+                ui.set_opacity(0.35 + 0.65 * tab_ease);
+                if is_tab_animating {
+                    let slide = (1.0 - tab_ease) * 10.0;
+                    if self.tab_slide_dir >= 0.0 {
+                        ui.add_space(slide);
+                    }
+                }
+                match self.tab {
+                    Tab::Dashboard => self.draw_dashboard(ui),
+                    Tab::Strategies => self.draw_strategies(ui),
+                    Tab::Settings => self.draw_settings(ui),
+                    Tab::Logs => self.draw_logs(ui),
+                }
             });
 
-        if self.is_scanning
+        let ping_animating = self
+            .ping_anim_start
+            .map(|t| t.elapsed() < Duration::from_millis(550))
+            .unwrap_or(false);
+        let recent_interaction = self.last_interaction.elapsed() < Duration::from_millis(450);
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+
+        let manual_check = self.is_checking_update && !self.update_check_silent;
+        if is_tab_animating
+            || ping_animating
+            || recent_interaction
+            || self.is_scanning
             || self.is_pinging
             || self.is_downloading
-            || self.is_checking_update
+            || manual_check
             || self.is_updating_app
-            || self.running
         {
-            ctx.request_repaint_after(Duration::from_millis(80));
+            ctx.request_repaint();
+        } else if self.running && !is_minimized {
+            ctx.request_repaint_after(Duration::from_millis(24));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(400));
+            ctx.request_repaint_after(Duration::from_millis(450));
         }
     }
 }

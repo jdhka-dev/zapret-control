@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use sysinfo::{ProcessesToUpdate, System};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DISPLAY_VERSION: &str = "1.0.4.5";
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 const CONFIG_FILENAME: &str = "zapret_gui_config.json";
 const TASK_NAME: &str = "ZapretControlRust";
@@ -22,6 +23,8 @@ const ZAPRET_RELEASE_API: &str =
     "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/latest";
 const SELF_RELEASE_API: &str =
     "https://api.github.com/repos/jdhka-dev/zapret-control/releases/latest";
+const SELF_RELEASE_REDIRECT_URL: &str =
+    "https://github.com/jdhka-dev/zapret-control/releases/latest";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameFilterMode {
@@ -1150,14 +1153,15 @@ pub struct AppUpdateInfo {
     pub is_zip: bool,
 }
 
-pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64, u64)> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
     let core = trimmed.split(['-', '+']).next()?.trim();
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
     let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch))
+    let build = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch, build))
 }
 
 pub fn cleanup_old_self_update() {
@@ -1170,6 +1174,71 @@ pub fn cleanup_old_self_update() {
         if staged.is_file() {
             let _ = fs::remove_file(staged);
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateCheckOutcome {
+    UpToDate,
+    AlreadyNotified,
+    Found(AppUpdateInfo),
+}
+
+pub fn parse_tag_from_release_location(location: &str) -> Option<String> {
+    let trimmed = location.trim().trim_end_matches('/');
+    let (_, tag) = trimmed.rsplit_once("/tag/")?;
+    let clean = tag.split(['?', '#']).next()?.trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+fn check_latest_tag_via_redirect() -> Result<Option<String>, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(format!("zapret-control/{APP_VERSION}"))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client
+        .head(SELF_RELEASE_REDIRECT_URL)
+        .send()
+        .map_err(|e| format!("Ошибка проверки обновлений: {e}"))?;
+
+    if resp.status().is_redirection() {
+        if let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) {
+            return Ok(parse_tag_from_release_location(loc));
+        }
+    }
+    Ok(None)
+}
+
+pub fn check_app_update_fast(known_tag: Option<&str>) -> Result<UpdateCheckOutcome, String> {
+    let local_ver = parse_semver(APP_VERSION).unwrap_or((1, 0, 0, 0));
+
+    if let Some(tag) = check_latest_tag_via_redirect()? {
+        if let Some(remote_ver) = parse_semver(&tag) {
+            if remote_ver <= local_ver {
+                return Ok(UpdateCheckOutcome::UpToDate);
+            }
+            if known_tag == Some(tag.as_str()) {
+                return Ok(UpdateCheckOutcome::AlreadyNotified);
+            }
+        }
+    }
+
+    match check_app_update()? {
+        Some(info) => {
+            if known_tag == Some(info.tag.as_str()) {
+                Ok(UpdateCheckOutcome::AlreadyNotified)
+            } else {
+                Ok(UpdateCheckOutcome::Found(info))
+            }
+        }
+        None => Ok(UpdateCheckOutcome::UpToDate),
     }
 }
 
@@ -1197,7 +1266,7 @@ pub fn check_app_update() -> Result<Option<AppUpdateInfo>, String> {
 
     let remote_ver = parse_semver(&tag)
         .ok_or_else(|| format!("Некорректный формат версии: {tag}"))?;
-    let local_ver = parse_semver(APP_VERSION).unwrap_or((1, 0, 0));
+    let local_ver = parse_semver(APP_VERSION).unwrap_or((1, 0, 0, 0));
 
     if remote_ver <= local_ver {
         return Ok(None);
@@ -1410,8 +1479,10 @@ start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterT
 
     #[test]
     fn test_parse_semver() {
-        assert_eq!(parse_semver("v1.0.1"), Some((1, 0, 1)));
-        assert_eq!(parse_semver("1.10.4"), Some((1, 10, 4)));
+        assert_eq!(parse_semver("v1.0.1"), Some((1, 0, 1, 0)));
+        assert_eq!(parse_semver("1.0.4.5"), Some((1, 0, 4, 5)));
+        assert_eq!(parse_semver("1.10.4"), Some((1, 10, 4, 0)));
+        assert!(parse_semver("v1.0.4.5").unwrap() > parse_semver("v1.0.4").unwrap());
         assert!(parse_semver("v1.10.0").unwrap() > parse_semver("1.2.9").unwrap());
         assert!(parse_semver("v1.0.1").unwrap() > parse_semver("1.0.0").unwrap());
     }
@@ -1424,5 +1495,17 @@ start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterT
         let mut items = vec![c.clone(), a.clone(), b.clone()];
         items.sort_by(|x, y| compare_natural_desc(x, y));
         assert_eq!(items, vec![b, a, c]);
+    }
+
+    #[test]
+    fn test_parse_tag_from_release_location() {
+        assert_eq!(
+            parse_tag_from_release_location("https://github.com/jdhka-dev/zapret-control/releases/tag/v1.0.5"),
+            Some("v1.0.5".to_string())
+        );
+        assert_eq!(
+            parse_tag_from_release_location("https://github.com/jdhka-dev/zapret-control/releases/tag/v1.0.4.5/"),
+            Some("v1.0.4.5".to_string())
+        );
     }
 }

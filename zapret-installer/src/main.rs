@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
+use eframe::egui::{self, Color32, Id, Pos2, RichText, Rounding, Stroke, Vec2};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_VERSION: &str = "1.0.4.5";
 const UNINSTALL_REG_KEY: &str =
     r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\ZapretControl";
 const UNINSTALL_REG_KEY_WOW: &str =
@@ -439,8 +439,33 @@ struct InstallerApp {
     installed_exe: Option<PathBuf>,
     cleanup_pending: Option<(PathBuf, bool)>,
     cleanup_triggered: bool,
+    stage_anim_start: Instant,
     logo_tex: Option<egui::TextureHandle>,
     rx: Option<Receiver<WorkerEvent>>,
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+fn draw_animated_check(painter: &egui::Painter, center: Pos2, radius: f32, progress: f32, col: Color32) {
+    let p = ease_out_cubic(progress);
+    painter.circle_stroke(center, radius * p, Stroke::new(2.0_f32, col));
+    if p > 0.2 {
+        let s = ((p - 0.2) / 0.8).clamp(0.0, 1.0);
+        let a = Pos2::new(center.x - radius * 0.42, center.y + radius * 0.05);
+        let b = Pos2::new(center.x - radius * 0.10, center.y + radius * 0.36);
+        let c = Pos2::new(center.x + radius * 0.45, center.y - radius * 0.30);
+        let seg1 = (s * 2.0).clamp(0.0, 1.0);
+        let ab = Pos2::new(a.x + (b.x - a.x) * seg1, a.y + (b.y - a.y) * seg1);
+        painter.line_segment([a, ab], Stroke::new(2.2_f32, col));
+        if s > 0.5 {
+            let seg2 = ((s - 0.5) * 2.0).clamp(0.0, 1.0);
+            let bc = Pos2::new(b.x + (c.x - b.x) * seg2, b.y + (c.y - b.y) * seg2);
+            painter.line_segment([b, bc], Stroke::new(2.2_f32, col));
+        }
+    }
 }
 
 fn configure_fonts(ctx: &egui::Context) {
@@ -524,6 +549,7 @@ impl InstallerApp {
             installed_exe: None,
             cleanup_pending: None,
             cleanup_triggered: false,
+            stage_anim_start: Instant::now(),
             logo_tex,
             rx: None,
         }
@@ -531,6 +557,7 @@ impl InstallerApp {
 
     fn start_install(&mut self) {
         self.stage = Stage::Working;
+        self.stage_anim_start = Instant::now();
         self.progress = 0.05;
         self.logs.clear();
         let cfg = InstallConfig {
@@ -552,6 +579,7 @@ impl InstallerApp {
     fn start_uninstall(&mut self) {
         self.is_uninstall = true;
         self.stage = Stage::Working;
+        self.stage_anim_start = Instant::now();
         self.progress = 0.05;
         self.logs.clear();
         let dir = PathBuf::from(self.install_dir_str.trim());
@@ -600,12 +628,14 @@ impl eframe::App for InstallerApp {
                             self.installed_exe = Some(path);
                         }
                         self.stage = Stage::Done;
+                        self.stage_anim_start = Instant::now();
                         self.rx = None;
                         break;
                     }
                     WorkerEvent::Finished(Err(err)) => {
                         self.error_msg = err;
                         self.stage = Stage::Failed;
+                        self.stage_anim_start = Instant::now();
                         self.rx = None;
                         break;
                     }
@@ -652,6 +682,14 @@ impl eframe::App for InstallerApp {
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(33, 45, 69)))
                     .rounding(Rounding::same(14.0))
                     .inner_margin(egui::Margin::same(18.0));
+
+                let stage_t = (self.stage_anim_start.elapsed().as_secs_f32() / 0.25).clamp(0.0, 1.0);
+                let stage_ease = ease_out_cubic(stage_t);
+                ui.set_opacity(0.35 + 0.65 * stage_ease);
+                if stage_t < 1.0 {
+                    ui.add_space((1.0 - stage_ease) * 10.0);
+                    ctx.request_repaint();
+                }
 
                 match self.stage {
                     Stage::Options => {
@@ -751,10 +789,19 @@ impl eframe::App for InstallerApp {
                         });
                     }
                     Stage::Working => {
+                        let smooth_p = ctx.animate_value_with_time(
+                            Id::new("setup_prog"),
+                            self.progress,
+                            0.20,
+                        );
                         card.show(ui, |ui| {
                             ui.label(RichText::new(&self.status_line).strong());
                             ui.add_space(8.0);
-                            ui.add(egui::ProgressBar::new(self.progress).show_percentage());
+                            ui.add(
+                                egui::ProgressBar::new(smooth_p)
+                                    .fill(Color32::from_rgb(99, 102, 241))
+                                    .show_percentage(),
+                            );
                             ui.add_space(10.0);
                             for l in &self.logs {
                                 ui.label(
@@ -764,20 +811,34 @@ impl eframe::App for InstallerApp {
                                 );
                             }
                         });
-                        ctx.request_repaint_after(Duration::from_millis(80));
+                        ctx.request_repaint();
                     }
                     Stage::Done => {
+                        let done_t = (self.stage_anim_start.elapsed().as_secs_f32() / 0.45).clamp(0.0, 1.0);
+                        if done_t < 1.0 {
+                            ctx.request_repaint();
+                        }
                         card.show(ui, |ui| {
-                            ui.label(
-                                RichText::new(if self.is_uninstall {
-                                    "Zapret Control полностью удалён с компьютера."
-                                } else {
-                                    "Zapret Control успешно установлен!"
-                                })
-                                .size(16.0)
-                                .strong()
-                                .color(Color32::from_rgb(52, 211, 153)),
-                            );
+                            ui.horizontal(|ui| {
+                                let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
+                                draw_animated_check(
+                                    ui.painter(),
+                                    icon_r.center(),
+                                    11.0,
+                                    done_t,
+                                    Color32::from_rgb(52, 211, 153),
+                                );
+                                ui.label(
+                                    RichText::new(if self.is_uninstall {
+                                        "Zapret Control полностью удалён с компьютера."
+                                    } else {
+                                        "Zapret Control успешно установлен!"
+                                    })
+                                    .size(16.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(52, 211, 153)),
+                                );
+                            });
                             ui.add_space(8.0);
                             if !self.is_uninstall {
                                 ui.label(
