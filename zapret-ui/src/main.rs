@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use backend::{
     benchmark_detailed, check_app_update, cleanup_old_self_update, download_and_apply_app_update,
-    download_latest_zapret, find_zapret_dir, get_game_filter, get_ipset_mode,
+    download_latest_zapret, find_zapret_dir, get_game_filter, get_ipset_mode, has_winws_binary,
     is_autostart_enabled, is_winws_running, list_strategies, load_quick_check_targets,
     scan_all_strategies, set_autostart, set_game_filter, set_ipset_mode, start_zapret,
     stop_zapret, update_ipset_list, AppConfig, AppUpdateInfo, CachedScanResult, GameFilterMode,
@@ -1275,14 +1275,14 @@ impl ZapretApp {
                 ui.label(RichText::new(path_str).color(Color32::from_rgb(148, 163, 184)));
                 if ui.button("Выбрать папку…").clicked() {
                     if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                        if folder.join("bin").join("winws.exe").is_file() {
+                        if has_winws_binary(&folder) {
                             self.config.zapret_dir = folder.display().to_string();
                             self.config.save();
                             self.zapret_dir = Some(folder);
                             self.refresh_dir_settings();
                             self.log("Папка zapret обновлена");
                         } else {
-                            self.log("❌ В выбранной папке нет bin\\winws.exe");
+                            self.log("❌ В выбранной папке нет bin\\winws.exe или bin\\winws2.exe");
                         }
                     }
                 }

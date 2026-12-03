@@ -231,6 +231,11 @@ pub fn get_app_base_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
+pub fn has_winws_binary(dir: &Path) -> bool {
+    let bin = dir.join("bin");
+    bin.join("winws.exe").is_file() || bin.join("winws2.exe").is_file()
+}
+
 pub fn find_zapret_dir(custom: Option<&str>) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(c) = custom {
@@ -271,7 +276,7 @@ pub fn find_zapret_dir(custom: Option<&str>) -> Option<PathBuf> {
     }
 
     for p in expanded {
-        if p.join("bin").join("winws.exe").is_file() {
+        if has_winws_binary(&p) {
             // Avoid fs::canonicalize on Windows because \\?\ UNC prefix breaks Cygwin/winws.exe
             let clean = p
                 .to_string_lossy()
@@ -482,24 +487,95 @@ fn split_windows_args(input: &str) -> Vec<String> {
     args
 }
 
+fn get_youtube_ws_vars(zapret_dir: &Path) -> (String, String) {
+    let lua_dir = zapret_dir.join("lua");
+    if !lua_dir.join("wssize-compensate.lua").is_file() {
+        return (String::new(), String::new());
+    }
+
+    let flag = zapret_dir.join("utils").join("youtube_ws.enabled");
+    let mut mode = if flag.is_file() {
+        String::new()
+    } else {
+        "ws-disorder".to_string()
+    };
+
+    if let Ok(text) = fs::read_to_string(&flag) {
+        for raw in text.lines() {
+            let line = raw.trim();
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("mode") {
+                    mode = v.trim().to_ascii_lowercase();
+                }
+            }
+        }
+    }
+
+    let (actions, extra) = match mode.as_str() {
+        "disabled" => return (String::new(), String::new()),
+        "ws-fake" => (
+            "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
+            " --blob=gz:0x00000000",
+        ),
+        "ws-disorder2" => (
+            "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero",
+            "",
+        ),
+        _ => ("--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero", ""),
+    };
+
+    let comp = lua_dir.join("wssize-compensate.lua");
+    let retry = lua_dir.join("wssize-retry.lua");
+    let options = format!(
+        "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"{}\" --lua-init=@\"{}\"{}",
+        comp.display(),
+        retry.display(),
+        extra
+    );
+    let profile = format!(
+        "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello {actions} --new"
+    );
+    (options, profile)
+}
+
 pub fn parse_bat_args(zapret_dir: &Path, bat_path: &Path) -> Result<(PathBuf, Vec<String>), String> {
     let raw = fs::read_to_string(bat_path).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
-    // Join batch line continuations (`^` followed by newline)
-    let normalized = raw.replace("^\r\n", " ").replace("^\n", " ");
 
-    let winws_line = normalized
-        .lines()
-        .find(|l| {
-            let trimmed = l.trim_start();
-            let low_trim = trimmed.to_ascii_lowercase();
-            if trimmed.starts_with("::") || low_trim.starts_with("rem ") || low_trim == "rem" {
-                return false;
+    let mut joined = String::new();
+    let mut capturing = false;
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        let low_trim = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty() || trimmed.starts_with("::") || low_trim.starts_with("rem ") || low_trim == "rem" {
+            continue;
+        }
+        if !capturing {
+            if low_trim.contains("winws.exe") || low_trim.contains("winws2.exe") {
+                capturing = true;
+            } else {
+                continue;
             }
-            low_trim.contains("winws.exe") || low_trim.contains("winws2.exe")
-        })
-        .ok_or_else(|| format!("Команда winws.exe не найдена в {:?}", bat_path.file_name()))?;
+        }
+        let has_cont = trimmed.ends_with('^');
+        let piece = if has_cont {
+            trimmed[..trimmed.len() - 1].trim_end()
+        } else {
+            trimmed
+        };
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(piece);
+        if !has_cont {
+            break;
+        }
+    }
 
-    let low_line = winws_line.to_ascii_lowercase();
+    if !capturing {
+        return Err(format!("Команда winws.exe не найдена в {:?}", bat_path.file_name()));
+    }
+
+    let low_line = joined.to_ascii_lowercase();
     let exe_name = if low_line.contains("winws2.exe") {
         "winws2.exe"
     } else {
@@ -509,7 +585,7 @@ pub fn parse_bat_args(zapret_dir: &Path, bat_path: &Path) -> Result<(PathBuf, Ve
     let marker_idx = low_line
         .find(exe_name)
         .ok_or_else(|| "Не удалось разобрать строку запуска".to_string())?;
-    let mut after = &winws_line[marker_idx + exe_name.len()..];
+    let mut after = &joined[marker_idx + exe_name.len()..];
     if let Some(stripped) = after.strip_prefix('"') {
         after = stripped;
     }
@@ -524,13 +600,18 @@ pub fn parse_bat_args(zapret_dir: &Path, bat_path: &Path) -> Result<(PathBuf, Ve
 
     let bin_str = format!("{}\\", zapret_dir.join("bin").display());
     let lists_str = format!("{}\\", zapret_dir.join("lists").display());
+    let lua_str = format!("{}\\", zapret_dir.join("lua").display());
+    let (yt_opts, yt_prof) = get_youtube_ws_vars(zapret_dir);
 
     let expanded = after
         .replace("%BIN%", &bin_str)
         .replace("%LISTS%", &lists_str)
+        .replace("%LUA%", &lua_str)
         .replace("%GameFilter%", gf)
         .replace("%GameFilterTCP%", gf_tcp)
-        .replace("%GameFilterUDP%", gf_udp);
+        .replace("%GameFilterUDP%", gf_udp)
+        .replace("%YoutubeWSOptions%", &yt_opts)
+        .replace("%YoutubeWSProfile%", &yt_prof);
 
     let unescaped = unescape_batch_carets(expanded.trim());
     let args = split_windows_args(unescaped.trim());
@@ -1028,7 +1109,11 @@ pub fn download_latest_zapret() -> Result<PathBuf, String> {
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index(i) {
             if let Some(p) = entry.enclosed_name() {
-                if p == Path::new("bin/winws.exe") || p == Path::new("bin\\winws.exe") {
+                if p == Path::new("bin/winws.exe")
+                    || p == Path::new("bin\\winws.exe")
+                    || p == Path::new("bin/winws2.exe")
+                    || p == Path::new("bin\\winws2.exe")
+                {
                     has_root_bin = true;
                     break;
                 }
@@ -1047,12 +1132,12 @@ pub fn download_latest_zapret() -> Result<PathBuf, String> {
         .extract(&extract_dir)
         .map_err(|e| format!("Ошибка распаковки ZIP: {e}"))?;
 
-    if extract_dir.join("bin").join("winws.exe").is_file() {
+    if has_winws_binary(&extract_dir) {
         return Ok(extract_dir);
     }
 
     find_zapret_dir(None)
-        .ok_or_else(|| "Архив распакован, но bin\\winws.exe не найден".to_string())
+        .ok_or_else(|| "Архив распакован, но bin\\winws.exe / bin\\winws2.exe не найден".to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -1283,6 +1368,42 @@ start \"запрет: тест\" /min \"%BIN%winws.exe\" --wf-tcp=80,443,%GameFi
         assert!(args.contains(&"--wf-tcp=80,443,12".to_string()));
         assert!(args.contains(&"--dpi-desync-fake-tls=!".to_string()), "got args: {:?}", args);
         assert!(!args.iter().any(|a| a.contains("^!")), "caret left unescaped: {:?}", args);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_parse_bat_args_winws2_blank_lines_and_lua() {
+        let tmp = std::env::temp_dir().join("zapret_control_unit_test_winws2");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("bin")).unwrap();
+        fs::create_dir_all(tmp.join("lists")).unwrap();
+        fs::create_dir_all(tmp.join("lua")).unwrap();
+        fs::create_dir_all(tmp.join("utils")).unwrap();
+        fs::write(tmp.join("bin").join("winws2.exe"), b"").unwrap();
+        fs::write(tmp.join("lua").join("wssize-compensate.lua"), b"").unwrap();
+        fs::write(tmp.join("lua").join("wssize-retry.lua"), b"").unwrap();
+
+        let bat = tmp.join("general.bat");
+        let content = "\
+@echo off\r\n\
+set \"BIN=%~dp0bin\\\"\r\n\
+set \"LISTS=%~dp0lists\\\"\r\n\
+set \"LUA=%~dp0lua\\\"\r\n\
+start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterTCP% %YoutubeWSOptions% ^\r\n\
+\r\n\
+--lua-init=@\"%LUA%blobs.lua\" ^\r\n\
+%YoutubeWSProfile% ^\r\n\
+--name=\"Domain\" --filter-tcp=443\r\n";
+        fs::write(&bat, content).unwrap();
+
+        assert!(has_winws_binary(&tmp));
+        let (exe, args) = parse_bat_args(&tmp, &bat).unwrap();
+        assert_eq!(exe, tmp.join("bin").join("winws2.exe"));
+        assert!(args.iter().any(|a| a == "--wf-tcp-empty=1"), "missing YoutubeWSOptions: {:?}", args);
+        assert!(args.iter().any(|a| a.starts_with("--lua-init=@") && a.contains("blobs.lua")), "missing lua blobs: {:?}", args);
+        assert!(args.iter().any(|a| a == "--name=GooglevideoWS"), "missing YoutubeWSProfile: {:?}", args);
+        assert!(args.iter().any(|a| a == "--name=Domain"), "missing Domain profile after blank line: {:?}", args);
 
         let _ = fs::remove_dir_all(&tmp);
     }
