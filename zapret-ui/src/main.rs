@@ -2,7 +2,7 @@
 
 mod backend;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
@@ -17,9 +17,33 @@ use backend::{
     IpsetMode, ScanEvent, StrategyResult, StrategyStatus, APP_VERSION,
 };
 use chrono::Local;
-use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
+use eframe::egui::{
+    self, Align, Color32, FontData, FontDefinitions, FontFamily, Frame, Layout,
+    Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon as TrayIconData, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+// Color tokens
+const BG_CANVAS: Color32 = Color32::from_rgb(8, 12, 20);
+const BG_SIDEBAR: Color32 = Color32::from_rgb(12, 18, 30);
+const BG_CARD: Color32 = Color32::from_rgb(17, 24, 39);
+const BG_CARD_ALT: Color32 = Color32::from_rgb(22, 31, 49);
+const BG_TRACK: Color32 = Color32::from_rgb(10, 15, 26);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(33, 45, 69);
+const BORDER_BRIGHT: Color32 = Color32::from_rgb(51, 68, 102);
+
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(248, 250, 252);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(148, 163, 184);
+const TEXT_MUTED: Color32 = Color32::from_rgb(100, 116, 139);
+
+const ACCENT_EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
+const ACCENT_EMERALD_LT: Color32 = Color32::from_rgb(52, 211, 153);
+const ACCENT_EMERALD_DARK: Color32 = Color32::from_rgb(2, 44, 34);
+const ACCENT_INDIGO: Color32 = Color32::from_rgb(99, 102, 241);
+const ACCENT_INDIGO_LT: Color32 = Color32::from_rgb(129, 140, 248);
+const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
+const ACCENT_ROSE: Color32 = Color32::from_rgb(239, 68, 68);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -35,9 +59,9 @@ fn make_tray_rgba(running: bool) -> TrayIconData {
     let center = (size as f32 - 1.0) / 2.0;
 
     let (fr, fg, fb) = if running {
-        (16u8, 185u8, 129u8) // emerald
+        (16u8, 185u8, 129u8)
     } else {
-        (239u8, 68u8, 68u8) // rose
+        (239u8, 68u8, 68u8)
     };
 
     for y in 0..size {
@@ -46,17 +70,17 @@ fn make_tray_rgba(running: bool) -> TrayIconData {
             let dy = y as f32 - center;
             let dist = (dx * dx + dy * dy).sqrt();
             let idx = ((y * size + x) * 4) as usize;
-            if dist <= 14.5 && dist >= 11.5 {
+            if dist <= 14.5 && dist >= 11.2 {
                 rgba[idx] = fr;
                 rgba[idx + 1] = fg;
                 rgba[idx + 2] = fb;
                 rgba[idx + 3] = 255;
-            } else if dist < 11.5 && dist >= 7.5 {
-                rgba[idx] = 15;
-                rgba[idx + 1] = 23;
-                rgba[idx + 2] = 42;
+            } else if dist < 11.2 && dist >= 7.0 {
+                rgba[idx] = 12;
+                rgba[idx + 1] = 18;
+                rgba[idx + 2] = 30;
                 rgba[idx + 3] = 255;
-            } else if dist < 7.5 {
+            } else if dist < 7.0 {
                 rgba[idx] = fr;
                 rgba[idx + 1] = fg;
                 rgba[idx + 2] = fb;
@@ -67,6 +91,170 @@ fn make_tray_rgba(running: bool) -> TrayIconData {
     TrayIconData::from_rgba(rgba, size, size).expect("tray icon rgba")
 }
 
+fn load_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
+    let bytes = include_bytes!("../assets/zapret.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    Some(ctx.load_texture("zapret_logo", color_img, TextureOptions::LINEAR))
+}
+
+fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let windir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let fonts_dir = windir.join("Fonts");
+
+    let mut prop_names = Vec::new();
+    if let Ok(bytes) = std::fs::read(fonts_dir.join("segoeui.ttf")) {
+        fonts
+            .font_data
+            .insert("segoe_ui".to_owned(), FontData::from_owned(bytes).into());
+        prop_names.push("segoe_ui".to_owned());
+    }
+    if let Ok(bytes) = std::fs::read(fonts_dir.join("seguisym.ttf")) {
+        fonts
+            .font_data
+            .insert("segoe_sym".to_owned(), FontData::from_owned(bytes).into());
+        prop_names.push("segoe_sym".to_owned());
+    }
+
+    if !prop_names.is_empty() {
+        if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
+            for (i, name) in prop_names.into_iter().enumerate() {
+                list.insert(i, name);
+            }
+        }
+    }
+
+    if let Ok(bytes) = std::fs::read(fonts_dir.join("consola.ttf")) {
+        fonts
+            .font_data
+            .insert("consolas".to_owned(), FontData::from_owned(bytes).into());
+        if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
+            list.insert(0, "consolas".to_owned());
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+fn detect_engine_label(zapret_dir: Option<&Path>) -> &'static str {
+    if let Some(dir) = zapret_dir {
+        if dir.join("bin").join("winws2.exe").is_file() {
+            return "winws2.exe (Zapret 2)";
+        }
+        if dir.join("bin").join("winws.exe").is_file() {
+            return "winws.exe (Zapret 1)";
+        }
+    }
+    "Не найден"
+}
+
+fn draw_nav_vector_icon(painter: &egui::Painter, rect: Rect, tab: Tab, color: Color32) {
+    let c = rect.center();
+    let s = Stroke::new(1.7_f32, color);
+    match tab {
+        Tab::Dashboard => {
+            // Shield outline
+            let w = rect.width() * 0.40;
+            let h = rect.height() * 0.44;
+            let pts = vec![
+                Pos2::new(c.x, c.y - h),
+                Pos2::new(c.x + w, c.y - h * 0.55),
+                Pos2::new(c.x + w * 0.72, c.y + h * 0.48),
+                Pos2::new(c.x, c.y + h),
+                Pos2::new(c.x - w * 0.72, c.y + h * 0.48),
+                Pos2::new(c.x - w, c.y - h * 0.55),
+            ];
+            painter.add(egui::Shape::closed_line(pts, s));
+        }
+        Tab::Strategies => {
+            // Lightning bolt
+            let dx = rect.width() * 0.34;
+            let dy = rect.height() * 0.44;
+            let pts = vec![
+                Pos2::new(c.x + dx * 0.25, c.y - dy),
+                Pos2::new(c.x - dx, c.y + dy * 0.08),
+                Pos2::new(c.x + dx * 0.05, c.y + dy * 0.08),
+                Pos2::new(c.x - dx * 0.25, c.y + dy),
+                Pos2::new(c.x + dx, c.y - dy * 0.08),
+                Pos2::new(c.x - dx * 0.05, c.y - dy * 0.08),
+            ];
+            painter.add(egui::Shape::closed_line(pts, s));
+        }
+        Tab::Settings => {
+            // Three horizontal sliders
+            let half = rect.width() * 0.38;
+            for (row_idx, offset_x) in [(-0.28, -0.15), (0.0, 0.18), (0.28, -0.05)] {
+                let y = c.y + rect.height() * row_idx;
+                painter.line_segment([Pos2::new(c.x - half, y), Pos2::new(c.x + half, y)], s);
+                painter.circle_filled(Pos2::new(c.x + rect.width() * offset_x, y), 2.5, color);
+            }
+        }
+        Tab::Logs => {
+            // Terminal frame + >_
+            let r = Rect::from_center_size(c, Vec2::splat(rect.width() * 0.76));
+            painter.rect_stroke(r, 3.0, s);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - 4.0, c.y - 2.5),
+                    Pos2::new(c.x - 1.0, c.y),
+                ],
+                s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - 4.0, c.y + 2.5),
+                    Pos2::new(c.x - 1.0, c.y),
+                ],
+                s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + 1.0, c.y + 2.5),
+                    Pos2::new(c.x + 4.5, c.y + 2.5),
+                ],
+                s,
+            );
+        }
+    }
+}
+
+fn draw_power_glyph(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
+    let stroke = Stroke::new(2.1_f32, color);
+    let steps = 22usize;
+    let start_angle = -std::f32::consts::FRAC_PI_2 + 0.55;
+    let end_angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU - 0.55;
+    let pts: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            let a = start_angle + (end_angle - start_angle) * t;
+            Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, stroke));
+    painter.line_segment(
+        [
+            Pos2::new(center.x, center.y - radius * 1.15),
+            Pos2::new(center.x, center.y - radius * 0.10),
+        ],
+        stroke,
+    );
+}
+
+fn badge_pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, border: Color32) {
+    Frame::none()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .rounding(Rounding::same(99.0))
+        .inner_margin(Margin::symmetric(10.0, 3.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.5).strong().color(fg));
+        });
+}
+
 struct ZapretApp {
     config: AppConfig,
     zapret_dir: Option<PathBuf>,
@@ -74,9 +262,11 @@ struct ZapretApp {
     running: bool,
     active_strategy: String,
     last_status_check: Instant,
+    logo_tex: Option<TextureHandle>,
 
     // Strategies & Scan
     strategies: Vec<StrategyResult>,
+    strategy_filter: String,
     is_scanning: bool,
     scan_progress: (usize, usize),
     scan_current_name: String,
@@ -112,6 +302,7 @@ struct ZapretApp {
 
     // Logs
     logs: Vec<String>,
+    copied_log_until: Option<Instant>,
 
     // Tray
     tray_icon: Option<TrayIcon>,
@@ -126,7 +317,9 @@ struct ZapretApp {
 impl ZapretApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cleanup_old_self_update();
+        configure_fonts(&cc.egui_ctx);
         Self::configure_style(&cc.egui_ctx);
+        let logo_tex = load_logo_texture(&cc.egui_ctx);
 
         let config = AppConfig::load();
         let zapret_dir = find_zapret_dir(if config.zapret_dir.is_empty() {
@@ -150,7 +343,6 @@ impl ZapretApp {
 
         let autostart = is_autostart_enabled();
 
-        // Build tray menu
         let menu = Menu::new();
         let item_toggle = MenuItem::new(
             if running { "Выключить Запрет" } else { "Включить Запрет" },
@@ -186,7 +378,9 @@ impl ZapretApp {
             running,
             active_strategy: active_strategy.clone(),
             last_status_check: Instant::now(),
+            logo_tex,
             strategies: Vec::new(),
+            strategy_filter: String::new(),
             is_scanning: false,
             scan_progress: (0, 0),
             scan_current_name: String::new(),
@@ -205,13 +399,14 @@ impl ZapretApp {
             is_updating_app: false,
             app_update_rx: None,
             running_before_scan: running,
-            strategy_before_scan: active_strategy.clone(),
+            strategy_before_scan: active_strategy,
             game_filter,
             gf_tcp,
             gf_udp,
             ipset_mode,
             autostart,
             logs: Vec::new(),
+            copied_log_until: None,
             tray_icon,
             tray_toggle_item: item_toggle,
             tray_toggle_id,
@@ -238,26 +433,42 @@ impl ZapretApp {
     }
 
     fn configure_style(ctx: &egui::Context) {
+        let mut style = (*ctx.style()).clone();
+        style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+        style.spacing.button_padding = Vec2::new(12.0, 7.0);
+        style.spacing.scroll.bar_width = 8.0;
+
         let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(11, 15, 23);
-        visuals.window_fill = Color32::from_rgb(11, 15, 23);
-        visuals.extreme_bg_color = Color32::from_rgb(15, 23, 42);
-        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(19, 26, 38);
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(34, 45, 64));
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 41, 59);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(51, 65, 85);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(71, 85, 105);
-        visuals.widgets.inactive.rounding = Rounding::same(8.0);
-        visuals.widgets.hovered.rounding = Rounding::same(8.0);
-        visuals.widgets.active.rounding = Rounding::same(8.0);
-        visuals.selection.bg_fill = Color32::from_rgb(99, 102, 241);
-        ctx.set_visuals(visuals);
+        visuals.panel_fill = BG_CANVAS;
+        visuals.window_fill = BG_CANVAS;
+        visuals.extreme_bg_color = BG_TRACK;
+        visuals.faint_bg_color = Color32::from_rgb(14, 20, 34);
+        visuals.widgets.noninteractive.bg_fill = BG_CARD;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+
+        visuals.widgets.inactive.bg_fill = BG_CARD_ALT;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(226, 232, 240));
+        visuals.widgets.inactive.rounding = Rounding::same(9.0);
+
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 49, 75);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_BRIGHT);
+        visuals.widgets.hovered.rounding = Rounding::same(9.0);
+
+        visuals.widgets.active.bg_fill = Color32::from_rgb(47, 63, 97);
+        visuals.widgets.active.rounding = Rounding::same(9.0);
+
+        visuals.selection.bg_fill = ACCENT_INDIGO;
+        visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_INDIGO_LT);
+        style.visuals = visuals;
+        ctx.set_style(style);
     }
 
     fn log(&mut self, msg: impl Into<String>) {
         let ts = Local::now().format("%H:%M:%S");
         self.logs.push(format!("[{ts}] {}", msg.into()));
-        if self.logs.len() > 200 {
+        if self.logs.len() > 250 {
             self.logs.remove(0);
         }
     }
@@ -467,7 +678,6 @@ impl ZapretApp {
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
-        // Poll scan events
         let scan_events: Vec<ScanEvent> = self
             .scan_rx
             .as_ref()
@@ -475,88 +685,85 @@ impl ZapretApp {
             .unwrap_or_default();
         for ev in scan_events {
             match ev {
-                    ScanEvent::Progress {
-                        current,
-                        total,
-                        result,
-                    } => {
-                        self.scan_progress = (current, total);
-                        self.scan_current_name = result.name.clone();
-                        if result.status == StrategyStatus::Error && !result.error_msg.is_empty() {
-                            self.log(format!("❌ {}: {}", result.name, result.error_msg));
-                        }
-                        if let Some(slot) = self.strategies.iter_mut().find(|s| s.name == result.name) {
-                            *slot = result;
-                        }
-                        ctx.request_repaint();
+                ScanEvent::Progress {
+                    current,
+                    total,
+                    result,
+                } => {
+                    self.scan_progress = (current, total);
+                    self.scan_current_name = result.name.clone();
+                    if result.status == StrategyStatus::Error && !result.error_msg.is_empty() {
+                        self.log(format!("❌ {}: {}", result.name, result.error_msg));
                     }
-                    ScanEvent::Finished {
-                        results: sorted,
-                        cancelled,
-                    } => {
-                        self.is_scanning = false;
-                        self.scan_rx = None;
-                        // Preserve untested strategies if scan was cancelled early
-                        let mut merged = sorted.clone();
-                        for existing in &self.strategies {
-                            if !merged.iter().any(|r| r.name == existing.name) {
-                                merged.push(existing.clone());
-                            }
+                    if let Some(slot) = self.strategies.iter_mut().find(|s| s.name == result.name) {
+                        *slot = result;
+                    }
+                    ctx.request_repaint();
+                }
+                ScanEvent::Finished {
+                    results: sorted,
+                    cancelled,
+                } => {
+                    self.is_scanning = false;
+                    self.scan_rx = None;
+                    let mut merged = sorted.clone();
+                    for existing in &self.strategies {
+                        if !merged.iter().any(|r| r.name == existing.name) {
+                            merged.push(existing.clone());
                         }
-                        self.strategies = merged;
+                    }
+                    self.strategies = merged;
 
-                        // Cache results
-                        for r in &sorted {
-                            let st = match r.status {
-                                StrategyStatus::Ok => "ok",
-                                StrategyStatus::Partial => "partial",
-                                StrategyStatus::Failed => "failed",
-                                StrategyStatus::Error => "error",
-                                _ => "pending",
-                            };
-                            self.config.scan_results.insert(
-                                r.name.clone(),
-                                CachedScanResult {
-                                    status: st.to_string(),
-                                    passed: r.passed,
-                                    total: r.total,
-                                    avg_ping_ms: r.avg_ping_ms,
-                                },
-                            );
-                        }
-                        self.config.save();
+                    for r in &sorted {
+                        let st = match r.status {
+                            StrategyStatus::Ok => "ok",
+                            StrategyStatus::Partial => "partial",
+                            StrategyStatus::Failed => "failed",
+                            StrategyStatus::Error => "error",
+                            _ => "pending",
+                        };
+                        self.config.scan_results.insert(
+                            r.name.clone(),
+                            CachedScanResult {
+                                status: st.to_string(),
+                                passed: r.passed,
+                                total: r.total,
+                                avg_ping_ms: r.avg_ping_ms,
+                            },
+                        );
+                    }
+                    self.config.save();
 
-                        if cancelled {
-                            self.log("⏹ Сканирование отменено.");
-                            if self.running_before_scan {
-                                let prev = self.strategy_before_scan.clone();
-                                self.apply_strategy(&prev);
-                            } else {
-                                let _ = stop_zapret();
-                            }
-                        } else if let Some(best) = sorted.iter().find(|r| r.passed > 0) {
-                            let ping_txt = best
-                                .avg_ping_ms
-                                .map(|m| format!("{m:.0} ms"))
-                                .unwrap_or_else(|| "—".into());
-                            self.log(format!(
-                                "🏆 Лучшая стратегия: {} ({}/{}, {})",
-                                best.name, best.passed, best.total, ping_txt
-                            ));
-                            let best_name = best.name.clone();
-                            self.apply_strategy(&best_name);
+                    if cancelled {
+                        self.log("⏹ Сканирование отменено.");
+                        if self.running_before_scan {
+                            let prev = self.strategy_before_scan.clone();
+                            self.apply_strategy(&prev);
                         } else {
                             let _ = stop_zapret();
-                            self.log("⚠ Ни одна стратегия не прошла проверку.");
                         }
-                        self.refresh_process_state();
-                        ctx.request_repaint();
-                        break;
+                    } else if let Some(best) = sorted.iter().find(|r| r.passed > 0) {
+                        let ping_txt = best
+                            .avg_ping_ms
+                            .map(|m| format!("{m:.0} ms"))
+                            .unwrap_or_else(|| "—".into());
+                        self.log(format!(
+                            "🏆 Лучшая стратегия: {} ({}/{}, {})",
+                            best.name, best.passed, best.total, ping_txt
+                        ));
+                        let best_name = best.name.clone();
+                        self.apply_strategy(&best_name);
+                    } else {
+                        let _ = stop_zapret();
+                        self.log("⚠ Ни одна стратегия не прошла проверку.");
                     }
+                    self.refresh_process_state();
+                    ctx.request_repaint();
+                    break;
                 }
+            }
         }
 
-        // Poll quick ping
         if let Some(ref rx) = self.ping_rx {
             match rx.try_recv() {
                 Ok(details) => {
@@ -597,7 +804,6 @@ impl ZapretApp {
             }
         }
 
-        // Poll zapret download
         if let Some(ref rx) = self.download_rx {
             match rx.try_recv() {
                 Ok(Ok(dir)) => {
@@ -629,7 +835,6 @@ impl ZapretApp {
             }
         }
 
-        // Poll app update check
         if let Some(ref rx) = self.update_check_rx {
             match rx.try_recv() {
                 Ok(Ok(Some(info))) => {
@@ -669,7 +874,6 @@ impl ZapretApp {
             }
         }
 
-        // Poll app self-update download/install
         if let Some(ref rx) = self.app_update_rx {
             match rx.try_recv() {
                 Ok(Ok(_path)) => {
@@ -695,7 +899,6 @@ impl ZapretApp {
             }
         }
 
-        // Poll Tray Menu Events
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             if ev.id == self.tray_toggle_id {
                 self.toggle_zapret();
@@ -714,7 +917,6 @@ impl ZapretApp {
             }
         }
 
-        // Poll Tray Double-Click
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
             if let TrayIconEvent::DoubleClick {
                 button: MouseButton::Left,
@@ -726,7 +928,6 @@ impl ZapretApp {
             }
         }
 
-        // Periodic status check
         if self.last_status_check.elapsed() >= Duration::from_millis(1200) {
             self.last_status_check = Instant::now();
             self.refresh_process_state();
@@ -734,103 +935,222 @@ impl ZapretApp {
     }
 
     // ------------------------------------------------------------------
-    // UI Sections
+    // UI Helpers
     // ------------------------------------------------------------------
-    fn card_frame() -> egui::Frame {
-        egui::Frame::none()
-            .fill(Color32::from_rgb(19, 26, 38))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 45, 64)))
-            .rounding(Rounding::same(12.0))
-            .inner_margin(egui::Margin::same(16.0))
+    fn card_frame() -> Frame {
+        Frame::none()
+            .fill(BG_CARD)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .rounding(Rounding::same(14.0))
+            .inner_margin(Margin::same(18.0))
     }
 
-    fn draw_sidebar(&mut self, ui: &mut egui::Ui) {
+    fn draw_nav_item(&mut self, ui: &mut Ui, target: Tab, label: &str, count_badge: Option<usize>) {
+        let selected = self.tab == target;
+        let width = ui.available_width();
+        let height = 40.0;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+
+        let hovered = resp.hovered();
+        let bg = if selected {
+            Color32::from_rgba_unmultiplied(99, 102, 241, 34)
+        } else if hovered {
+            Color32::from_rgba_unmultiplied(51, 65, 85, 80)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let border = if selected {
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(129, 140, 248, 120))
+        } else {
+            Stroke::NONE
+        };
+
+        let painter = ui.painter();
+        painter.rect(rect, 10.0, bg, border);
+
+        if selected {
+            let bar = Rect::from_min_size(
+                Pos2::new(rect.left() + 3.0, rect.top() + 8.0),
+                Vec2::new(3.0, rect.height() - 16.0),
+            );
+            painter.rect_filled(bar, 2.0, ACCENT_INDIGO_LT);
+        }
+
+        let fg = if selected {
+            TEXT_PRIMARY
+        } else if hovered {
+            Color32::from_rgb(226, 232, 240)
+        } else {
+            TEXT_SECONDARY
+        };
+
+        let icon_rect = Rect::from_min_size(
+            Pos2::new(rect.left() + 14.0, rect.center().y - 9.0),
+            Vec2::splat(18.0),
+        );
+        draw_nav_vector_icon(painter, icon_rect, target, if selected { ACCENT_INDIGO_LT } else { fg });
+
+        painter.text(
+            Pos2::new(rect.left() + 42.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(13.5),
+            fg,
+        );
+
+        if let Some(cnt) = count_badge.filter(|&n| n > 0) {
+            let txt = cnt.to_string();
+            let badge_rect = Rect::from_min_size(
+                Pos2::new(rect.right() - 36.0, rect.center().y - 9.5),
+                Vec2::new(26.0, 19.0),
+            );
+            painter.rect_filled(
+                badge_rect,
+                9.5,
+                if selected {
+                    Color32::from_rgba_unmultiplied(129, 140, 248, 50)
+                } else {
+                    BG_CARD_ALT
+                },
+            );
+            painter.text(
+                badge_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                txt,
+                egui::FontId::proportional(11.0),
+                if selected { TEXT_PRIMARY } else { TEXT_MUTED },
+            );
+        }
+
+        if resp.clicked() {
+            self.tab = target;
+        }
+    }
+
+    fn draw_sidebar(&mut self, ui: &mut Ui) {
         ui.vertical(|ui| {
-            ui.set_width(185.0);
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("ZAPRET")
-                    .size(20.0)
-                    .strong()
-                    .color(Color32::from_rgb(248, 250, 252)),
-            );
-            ui.label(
-                RichText::new(format!("DPI Bypass Control • v{APP_VERSION}"))
-                    .size(11.5)
-                    .color(Color32::from_rgb(148, 163, 184)),
-            );
-            ui.add_space(12.0);
+            ui.set_width(ui.available_width());
+            ui.add_space(4.0);
 
-            // Status pill
-            let (dot_col, status_txt) = if self.is_scanning {
-                (Color32::from_rgb(129, 140, 248), "СКАНИРОВАНИЕ")
-            } else if self.running {
-                (Color32::from_rgb(16, 185, 129), "АКТИВЕН")
-            } else {
-                (Color32::from_rgb(239, 68, 68), "ВЫКЛЮЧЕН")
-            };
-
-            egui::Frame::none()
-                .fill(Color32::from_rgb(15, 23, 42))
-                .stroke(Stroke::new(1.0_f32, dot_col))
-                .rounding(Rounding::same(8.0))
-                .inner_margin(egui::Margin::symmetric(10.0, 6.0))
-                .show(ui, |ui| {
+            // Brand header with actual shield logo
+            ui.horizontal(|ui| {
+                if let Some(ref tex) = self.logo_tex {
+                    ui.add(egui::Image::new((tex.id(), Vec2::splat(38.0))));
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(RichText::new("ZAPRET").size(18.5).strong().color(TEXT_PRIMARY));
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("●").color(dot_col).size(13.0));
-                        ui.label(RichText::new(status_txt).color(dot_col).strong().size(12.0));
+                        ui.label(
+                            RichText::new("Control")
+                                .size(12.0)
+                                .color(ACCENT_INDIGO_LT),
+                        );
+                        ui.label(
+                            RichText::new(format!("v{APP_VERSION}"))
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
                     });
                 });
+            });
 
-            ui.add_space(18.0);
+            ui.add_space(12.0);
 
-            let nav_items = [
-                (Tab::Dashboard, "🏠  Главная"),
-                (Tab::Strategies, "⚡  Стратегии и скан"),
-                (Tab::Settings, "⚙  Фильтры и настройки"),
-                (Tab::Logs, "📜  Журнал"),
-            ];
-            for (t, label) in nav_items {
-                let selected = self.tab == t;
-                let btn = egui::Button::new(
-                    RichText::new(label)
-                        .size(13.5)
-                        .color(if selected {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_rgb(148, 163, 184)
-                        }),
+            // Animated status card in sidebar
+            let time = ui.ctx().input(|i| i.time as f32);
+            let pulse = (time * 3.0).sin() * 0.5 + 0.5;
+            let (status_col, bg_tint, status_txt) = if self.is_scanning {
+                (
+                    ACCENT_INDIGO_LT,
+                    Color32::from_rgba_unmultiplied(99, 102, 241, 24),
+                    "СКАНИРОВАНИЕ",
                 )
-                .fill(if selected {
-                    Color32::from_rgb(51, 65, 85)
-                } else {
-                    Color32::TRANSPARENT
-                })
-                .min_size(Vec2::new(180.0, 36.0));
-                if ui.add(btn).clicked() {
-                    self.tab = t;
-                }
-                ui.add_space(4.0);
-            }
+            } else if self.running {
+                (
+                    ACCENT_EMERALD_LT,
+                    Color32::from_rgba_unmultiplied(16, 185, 129, 24),
+                    "ОБХОД АКТИВЕН",
+                )
+            } else {
+                (
+                    ACCENT_ROSE,
+                    Color32::from_rgba_unmultiplied(239, 68, 68, 18),
+                    "ОТКЛЮЧЁН",
+                )
+            };
+
+            Frame::none()
+                .fill(bg_tint)
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(status_col.r(), status_col.g(), status_col.b(), 115),
+                ))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(Margin::symmetric(12.0, 9.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        let p = ui.painter();
+                        if self.running || self.is_scanning {
+                            let halo_alpha = (35.0 + pulse * 55.0) as u8;
+                            p.circle_filled(
+                                dot_rect.center(),
+                                6.5,
+                                Color32::from_rgba_unmultiplied(
+                                    status_col.r(),
+                                    status_col.g(),
+                                    status_col.b(),
+                                    halo_alpha,
+                                ),
+                            );
+                        }
+                        p.circle_filled(dot_rect.center(), 4.0, status_col);
+                        ui.label(RichText::new(status_txt).color(status_col).strong().size(12.0));
+                    });
+                    if self.running || self.is_scanning {
+                        ui.add_space(2.0);
+                        let sub = if self.is_scanning && !self.scan_current_name.is_empty() {
+                            self.scan_current_name.as_str()
+                        } else {
+                            self.active_strategy.as_str()
+                        };
+                        ui.label(
+                            RichText::new(sub)
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                    }
+                });
+
+            ui.add_space(16.0);
+            ui.label(RichText::new("МЕНЮ").size(10.5).strong().color(TEXT_MUTED));
+            ui.add_space(2.0);
+
+            self.draw_nav_item(ui, Tab::Dashboard, "Главная", None);
+            self.draw_nav_item(ui, Tab::Strategies, "Стратегии и скан", Some(self.strategies.len()));
+            self.draw_nav_item(ui, Tab::Settings, "Настройки", None);
+            self.draw_nav_item(ui, Tab::Logs, "Журнал событий", Some(self.logs.len()));
 
             let mut trigger_check = false;
             let mut trigger_update = false;
             let avail_tag = self.available_update.as_ref().map(|u| u.tag.clone());
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                ui.add_space(4.0);
+            ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                ui.add_space(2.0);
                 if let Some(tag) = avail_tag {
                     let upd_btn = egui::Button::new(
                         RichText::new(if self.is_updating_app {
-                            "⏳ Обновление...".to_string()
+                            "Установка...".to_string()
                         } else {
-                            format!("⬆ Обновить до {tag}")
+                            format!("Обновить до {tag}")
                         })
                         .strong()
                         .size(12.5)
-                        .color(Color32::from_rgb(2, 44, 34)),
+                        .color(ACCENT_EMERALD_DARK),
                     )
-                    .fill(Color32::from_rgb(52, 211, 153))
-                    .min_size(Vec2::new(180.0, 34.0));
+                    .fill(ACCENT_EMERALD_LT)
+                    .rounding(Rounding::same(10.0))
+                    .min_size(Vec2::new(ui.available_width(), 36.0));
                     if ui
                         .add_enabled(!self.is_updating_app && !self.is_scanning, upd_btn)
                         .clicked()
@@ -840,15 +1160,17 @@ impl ZapretApp {
                 } else {
                     let chk_btn = egui::Button::new(
                         RichText::new(if self.is_checking_update {
-                            "⏳ Проверка..."
+                            "Проверка обновлений..."
                         } else {
-                            "↻ Проверить обновы"
+                            "Проверить обновления"
                         })
                         .size(12.0)
-                        .color(Color32::from_rgb(148, 163, 184)),
+                        .color(TEXT_SECONDARY),
                     )
-                    .fill(Color32::from_rgb(30, 41, 59))
-                    .min_size(Vec2::new(180.0, 30.0));
+                    .fill(BG_CARD_ALT)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(10.0))
+                    .min_size(Vec2::new(ui.available_width(), 32.0));
                     if ui
                         .add_enabled(!self.is_checking_update && !self.is_updating_app, chk_btn)
                         .clicked()
@@ -865,25 +1187,89 @@ impl ZapretApp {
         });
     }
 
-    fn draw_dashboard(&mut self, ui: &mut egui::Ui) {
+    fn draw_power_button(&self, ui: &mut Ui) -> egui::Response {
+        let size = Vec2::new(196.0, 54.0);
+        let enabled = !self.is_scanning;
+        let sense = if enabled { Sense::click() } else { Sense::hover() };
+        let (rect, resp) = ui.allocate_exact_size(size, sense);
+
+        let hovered = resp.hovered() && enabled;
+        let (fill, stroke_col, text_col, label) = if self.running {
+            (
+                if hovered {
+                    Color32::from_rgb(248, 86, 86)
+                } else {
+                    ACCENT_ROSE
+                },
+                Color32::from_rgb(254, 148, 148),
+                Color32::WHITE,
+                "ВЫКЛЮЧИТЬ ЗАПРЕТ",
+            )
+        } else {
+            (
+                if hovered {
+                    ACCENT_EMERALD_LT
+                } else {
+                    ACCENT_EMERALD
+                },
+                Color32::from_rgb(110, 231, 183),
+                ACCENT_EMERALD_DARK,
+                "ВКЛЮЧИТЬ ЗАПРЕТ",
+            )
+        };
+
+        let p = ui.painter();
+        if hovered || self.running {
+            let glow_rect = rect.expand(3.0);
+            p.rect_filled(
+                glow_rect,
+                16.0,
+                Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), 36),
+            );
+        }
+        p.rect(
+            rect,
+            13.0,
+            if enabled {
+                fill
+            } else {
+                Color32::from_rgb(45, 55, 72)
+            },
+            Stroke::new(1.0_f32, stroke_col),
+        );
+
+        let glyph_center = Pos2::new(rect.left() + 26.0, rect.center().y);
+        draw_power_glyph(p, glyph_center, 8.0, text_col);
+        p.text(
+            Pos2::new(rect.left() + 45.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(13.5),
+            text_col,
+        );
+
+        resp
+    }
+
+    fn draw_dashboard(&mut self, ui: &mut Ui) {
         if let Some(info) = self.available_update.clone() {
             let mut do_update = false;
-            egui::Frame::none()
-                .fill(Color32::from_rgb(16, 42, 36))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(16, 185, 129)))
-                .rounding(Rounding::same(12.0))
-                .inner_margin(egui::Margin::symmetric(16.0, 10.0))
+            Frame::none()
+                .fill(Color32::from_rgb(13, 39, 34))
+                .stroke(Stroke::new(1.0_f32, ACCENT_EMERALD))
+                .rounding(Rounding::same(13.0))
+                .inner_margin(Margin::symmetric(16.0, 12.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "🎉 Вышло обновление Zapret Control {} (у вас v{APP_VERSION})",
+                                    "Доступно обновление Zapret Control {} (текущая v{APP_VERSION})",
                                     info.tag
                                 ))
                                 .strong()
                                 .size(14.0)
-                                .color(Color32::from_rgb(110, 231, 183)),
+                                .color(Color32::from_rgb(167, 243, 208)),
                             );
                             if !info.notes.is_empty() {
                                 let preview = info
@@ -891,28 +1277,29 @@ impl ZapretApp {
                                     .lines()
                                     .find(|l| !l.trim().is_empty())
                                     .unwrap_or("")
-                                    .trim();
+                                    .trim()
+                                    .trim_start_matches(['#', '-', '*', ' ']);
                                 if !preview.is_empty() {
                                     ui.label(
                                         RichText::new(preview)
-                                            .size(11.5)
+                                            .size(12.0)
                                             .color(Color32::from_rgb(209, 250, 229)),
                                     );
                                 }
                             }
                         });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let upd_btn = egui::Button::new(
                                 RichText::new(if self.is_updating_app {
-                                    "⏳ Установка..."
+                                    "Установка..."
                                 } else {
-                                    "⬇ Обновить сейчас"
+                                    "Обновить сейчас"
                                 })
                                 .strong()
-                                .color(Color32::from_rgb(2, 44, 34)),
+                                .color(ACCENT_EMERALD_DARK),
                             )
-                            .fill(Color32::from_rgb(52, 211, 153))
-                            .min_size(Vec2::new(155.0, 34.0));
+                            .fill(ACCENT_EMERALD_LT)
+                            .min_size(Vec2::new(150.0, 34.0));
                             if ui
                                 .add_enabled(!self.is_updating_app && !self.is_scanning, upd_btn)
                                 .clicked()
@@ -929,168 +1316,248 @@ impl ZapretApp {
         }
 
         if self.is_downloading {
-            Self::card_frame().show(ui, |ui| {
-                ui.label(
-                    RichText::new("⬇ Идёт скачивание zapret-discord-youtube с GitHub...")
-                        .color(Color32::from_rgb(129, 140, 248)),
-                );
-            });
+            Frame::none()
+                .fill(Color32::from_rgba_unmultiplied(99, 102, 241, 22))
+                .stroke(Stroke::new(1.0_f32, ACCENT_INDIGO))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(Margin::symmetric(16.0, 10.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Идёт скачивание zapret-discord-youtube с GitHub...")
+                            .strong()
+                            .color(ACCENT_INDIGO_LT),
+                    );
+                });
             ui.add_space(10.0);
         }
 
-        // Hero Power Card
-        Self::card_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    let title = if self.running {
-                        "Обход DPI включён"
-                    } else {
-                        "Обход DPI выключен"
-                    };
-                    ui.label(RichText::new(title).size(20.0).strong());
-                    ui.add_space(6.0);
+        // Hero Control Card
+        let hero_stroke = if self.running {
+            Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(16, 185, 129, 130))
+        } else {
+            Stroke::new(1.0_f32, BORDER_SUBTLE)
+        };
+        let hero_fill = if self.running {
+            Color32::from_rgb(14, 26, 36)
+        } else {
+            BG_CARD
+        };
+        Frame::none()
+            .fill(hero_fill)
+            .stroke(hero_stroke)
+            .rounding(Rounding::same(15.0))
+            .inner_margin(Margin::same(20.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            if self.running {
+                                badge_pill(
+                                    ui,
+                                    "ЗАЩИТА ВКЛЮЧЕНА",
+                                    ACCENT_EMERALD_LT,
+                                    Color32::from_rgba_unmultiplied(16, 185, 129, 30),
+                                    ACCENT_EMERALD,
+                                );
+                            } else {
+                                badge_pill(
+                                    ui,
+                                    "ВЫКЛЮЧЕНО",
+                                    TEXT_SECONDARY,
+                                    BG_CARD_ALT,
+                                    BORDER_SUBTLE,
+                                );
+                            }
+                            let engine = detect_engine_label(self.zapret_dir.as_deref());
+                            badge_pill(ui, engine, ACCENT_INDIGO_LT, BG_CARD_ALT, BORDER_SUBTLE);
+                        });
 
-                    let mut selected_strategy: Option<String> = None;
-                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
                         ui.label(
-                            RichText::new("Стратегия:")
-                                .size(13.0)
-                                .color(Color32::from_rgb(148, 163, 184)),
+                            RichText::new(if self.running {
+                                "Обход блокировок работает"
+                            } else {
+                                "Обход DPI остановлен"
+                            })
+                            .size(21.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
                         );
-                        let mut current_label = self.active_strategy.clone();
-                        if let Some(item) = self.strategies.iter().find(|s| s.name == self.active_strategy) {
-                            if let Some(ms) = item.avg_ping_ms {
-                                current_label = format!("{} ({ms:.0} ms)", item.name);
+
+                        ui.add_space(8.0);
+
+                        let mut selected_strategy: Option<String> = None;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Стратегия:").size(13.0).color(TEXT_SECONDARY));
+                            let selected_item = self
+                                .strategies
+                                .iter()
+                                .find(|s| s.name == self.active_strategy)
+                                .cloned();
+                            let current_label = self.active_strategy.clone();
+                            ui.add_enabled_ui(!self.is_scanning, |ui| {
+                                egui::ComboBox::from_id_salt("dashboard_strategy_select")
+                                    .selected_text(current_label)
+                                    .width(220.0)
+                                    .show_ui(ui, |ui| {
+                                        for item in &self.strategies {
+                                            let label = match item.avg_ping_ms {
+                                                Some(ms) if item.passed > 0 => {
+                                                    format!(
+                                                        "{}  ({}/{}, {ms:.0} ms)",
+                                                        item.name, item.passed, item.total
+                                                    )
+                                                }
+                                                _ => item.name.clone(),
+                                            };
+                                            if ui
+                                                .selectable_label(self.active_strategy == item.name, label)
+                                                .clicked()
+                                            {
+                                                selected_strategy = Some(item.name.clone());
+                                            }
+                                        }
+                                    });
+                            });
+
+                            if let Some(ref item) = selected_item {
+                                if let Some(ms) = item.avg_ping_ms.filter(|_| item.passed > 0) {
+                                    let col = if item.passed == item.total {
+                                        ACCENT_EMERALD_LT
+                                    } else {
+                                        ACCENT_AMBER
+                                    };
+                                    badge_pill(
+                                        ui,
+                                        &format!("{}/{} • {ms:.0} ms", item.passed, item.total),
+                                        col,
+                                        BG_CARD_ALT,
+                                        BORDER_SUBTLE,
+                                    );
+                                }
+                            }
+                        });
+
+                        if let Some(chosen) = selected_strategy {
+                            self.active_strategy = chosen.clone();
+                            self.config.last_strategy = chosen.clone();
+                            self.config.save();
+                            self.log(format!("Выбрана стратегия: {chosen}"));
+                            if self.running {
+                                self.apply_strategy(&chosen);
                             }
                         }
-                        ui.add_enabled_ui(!self.is_scanning, |ui| {
-                            egui::ComboBox::from_id_salt("dashboard_strategy_select")
-                                .selected_text(current_label)
-                                .width(260.0)
-                                .show_ui(ui, |ui| {
-                                    for item in &self.strategies {
-                                        let label = match item.avg_ping_ms {
-                                            Some(ms) if item.passed > 0 => {
-                                                format!("{}  •  {}/{} ({ms:.0} ms)", item.name, item.passed, item.total)
-                                            }
-                                            _ => item.name.clone(),
-                                        };
-                                        if ui
-                                            .selectable_label(self.active_strategy == item.name, label)
-                                            .clicked()
-                                        {
-                                            selected_strategy = Some(item.name.clone());
-                                        }
-                                    }
-                                });
-                        });
+
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("Последняя диагностика: {}", self.last_ping_summary))
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        );
                     });
 
-                    if let Some(chosen) = selected_strategy {
-                        self.active_strategy = chosen.clone();
-                        self.config.last_strategy = chosen.clone();
-                        self.config.save();
-                        self.log(format!("Выбрана стратегия: {chosen}"));
-                        if self.running {
-                            self.apply_strategy(&chosen);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.draw_power_button(ui).clicked() {
+                            self.toggle_zapret();
                         }
-                    }
-
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(format!("Последний пинг: {}", self.last_ping_summary))
-                            .size(12.5)
-                            .color(Color32::from_rgb(148, 163, 184)),
-                    );
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (btn_txt, btn_col, txt_col) = if self.running {
-                        (
-                            "ВЫКЛЮЧИТЬ ЗАПРЕТ",
-                            Color32::from_rgb(239, 68, 68),
-                            Color32::WHITE,
-                        )
-                    } else {
-                        (
-                            "ВКЛЮЧИТЬ ЗАПРЕТ",
-                            Color32::from_rgb(16, 185, 129),
-                            Color32::from_rgb(2, 44, 34),
-                        )
-                    };
-                    let power_btn = egui::Button::new(RichText::new(btn_txt).strong().size(14.5).color(txt_col))
-                        .fill(btn_col)
-                        .min_size(Vec2::new(195.0, 48.0));
-                    if ui.add_enabled(!self.is_scanning, power_btn).clicked() {
-                        self.toggle_zapret();
-                    }
+                    });
                 });
             });
-        });
 
         ui.add_space(12.0);
 
-        // Quick Actions Row
+        // Two Action Cards
         ui.columns(2, |cols| {
             Self::card_frame().show(&mut cols[0], |ui| {
-                ui.label(RichText::new("Поиск самого быстрого пути").size(15.0).strong());
+                ui.set_min_height(132.0);
+                ui.label(
+                    RichText::new("Умный подбор стратегии")
+                        .size(15.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Переберёт все general*.bat, замерит пинг до Discord / YouTube и сам включит лучший.")
-                        .size(12.0)
-                        .color(Color32::from_rgb(148, 163, 184)),
+                    RichText::new("Проверит все конфиги general*.bat на реальный отклик Discord и YouTube и сам включит самый быстрый.")
+                        .size(12.5)
+                        .color(TEXT_SECONDARY),
                 );
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 let scan_btn = egui::Button::new(
                     RichText::new(if self.is_scanning {
-                        "⏳ Идёт сканирование..."
+                        "Сканирование запущено..."
                     } else {
-                        "⚡ Скан самых быстрых путей"
+                        "Найти самую быструю стратегию"
                     })
                     .strong()
                     .color(Color32::WHITE),
                 )
-                .fill(Color32::from_rgb(99, 102, 241))
-                .min_size(Vec2::new(ui.available_width(), 38.0));
+                .fill(ACCENT_INDIGO)
+                .stroke(Stroke::new(1.0_f32, ACCENT_INDIGO_LT))
+                .rounding(Rounding::same(10.0))
+                .min_size(Vec2::new(ui.available_width(), 40.0));
                 if ui.add_enabled(!self.is_scanning, scan_btn).clicked() {
                     self.start_scan();
                 }
             });
 
             Self::card_frame().show(&mut cols[1], |ui| {
-                ui.label(RichText::new("Быстрая диагностика").size(15.0).strong());
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Проверит доступность Discord, YouTube и Cloudflare на текущей конфигурации.")
-                        .size(12.0)
-                        .color(Color32::from_rgb(148, 163, 184)),
-                );
-                ui.add_space(10.0);
-                let ping_btn = egui::Button::new(RichText::new(if self.is_pinging {
-                    "Проверка..."
+                ui.set_min_height(132.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Быстрая проверка серверов")
+                            .size(15.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let ping_btn = egui::Button::new(
+                            RichText::new(if self.is_pinging {
+                                "Проверка..."
+                            } else {
+                                "Проверить пинг"
+                            })
+                            .strong(),
+                        )
+                        .min_size(Vec2::new(125.0, 32.0));
+                        if ui
+                            .add_enabled(!self.is_pinging && !self.is_scanning, ping_btn)
+                            .clicked()
+                        {
+                            self.start_quick_ping();
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                if self.last_ping_details.is_empty() {
+                    ui.label(
+                        RichText::new("Нажмите «Проверить пинг», чтобы измерить задержку до Discord, YouTube и Cloudflare на текущей стратегии.")
+                            .size(12.5)
+                            .color(TEXT_SECONDARY),
+                    );
                 } else {
-                    "📡 Проверить текущий пинг"
-                }))
-                .min_size(Vec2::new(ui.available_width(), 38.0));
-                if ui.add_enabled(!self.is_pinging && !self.is_scanning, ping_btn).clicked() {
-                    self.start_quick_ping();
-                }
-
-                if !self.last_ping_details.is_empty() {
-                    ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         for (name, ms) in &self.last_ping_details {
-                            let (txt, col) = match ms {
-                                Some(v) => (
-                                    format!("✓ {name}: {v:.0} ms"),
-                                    Color32::from_rgb(16, 185, 129),
-                                ),
+                            let (txt, col, bg) = match ms {
+                                Some(v) => {
+                                    let c = if *v < 220.0 {
+                                        ACCENT_EMERALD_LT
+                                    } else {
+                                        ACCENT_AMBER
+                                    };
+                                    (
+                                        format!("{name}: {v:.0} ms"),
+                                        c,
+                                        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 20),
+                                    )
+                                }
                                 None => (
-                                    format!("✗ {name}"),
-                                    Color32::from_rgb(239, 68, 68),
+                                    format!("{name}: недоступен"),
+                                    ACCENT_ROSE,
+                                    Color32::from_rgba_unmultiplied(239, 68, 68, 22),
                                 ),
                             };
-                            ui.label(RichText::new(txt).size(11.5).color(col));
+                            badge_pill(ui, &txt, col, bg, BORDER_SUBTLE);
                         }
                     });
                 }
@@ -1099,75 +1566,177 @@ impl ZapretApp {
 
         ui.add_space(12.0);
 
-        // Quick Toggles Card
+        // Segmented Quick Filters Card
         Self::card_frame().show(ui, |ui| {
-            ui.label(RichText::new("Быстрые переключатели").size(15.0).strong());
-            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Режимы сетевой фильтрации")
+                    .size(15.5)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(10.0);
+
+            // Game Filter segmented control
             ui.horizontal(|ui| {
-                ui.label("Game Filter:");
-                for mode in [
-                    GameFilterMode::Disabled,
-                    GameFilterMode::All,
-                    GameFilterMode::Tcp,
-                    GameFilterMode::Udp,
-                ] {
-                    if ui.selectable_label(self.game_filter == mode, mode.label()).clicked() {
-                        self.game_filter = mode;
-                        if let Some(ref dir) = self.zapret_dir {
-                            set_game_filter(dir, mode, &self.gf_tcp, &self.gf_udp);
-                            self.log(format!("Game Filter: {}", mode.label()));
-                            if self.running {
-                                let s = self.active_strategy.clone();
-                                self.apply_strategy(&s);
-                            }
-                        }
-                    }
-                }
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("IPSet фильтр:");
-                for mode in [IpsetMode::Loaded, IpsetMode::None, IpsetMode::Any] {
-                    if ui.selectable_label(self.ipset_mode == mode, mode.label()).clicked() {
-                        if let Some(ref dir) = self.zapret_dir {
-                            match set_ipset_mode(dir, mode) {
-                                Ok(msg) => {
-                                    self.ipset_mode = mode;
-                                    self.log(msg);
-                                    if self.running {
-                                        let s = self.active_strategy.clone();
-                                        self.apply_strategy(&s);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(105.0, 32.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(RichText::new("Game Filter:").size(13.0).color(TEXT_SECONDARY));
+                    },
+                );
+                Frame::none()
+                    .fill(BG_TRACK)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(Margin::same(3.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for mode in [
+                                GameFilterMode::Disabled,
+                                GameFilterMode::All,
+                                GameFilterMode::Tcp,
+                                GameFilterMode::Udp,
+                            ] {
+                                let active = self.game_filter == mode;
+                                let btn = egui::Button::new(
+                                    RichText::new(mode.label())
+                                        .size(12.0)
+                                        .color(if active { Color32::WHITE } else { TEXT_SECONDARY }),
+                                )
+                                .fill(if active { ACCENT_INDIGO } else { Color32::TRANSPARENT })
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(7.0))
+                                .min_size(Vec2::new(0.0, 26.0));
+                                if ui.add(btn).clicked() && !active {
+                                    self.game_filter = mode;
+                                    if let Some(ref dir) = self.zapret_dir {
+                                        set_game_filter(dir, mode, &self.gf_tcp, &self.gf_udp);
+                                        self.log(format!("Game Filter: {}", mode.label()));
+                                        if self.running {
+                                            let s = self.active_strategy.clone();
+                                            self.apply_strategy(&s);
+                                        }
                                     }
                                 }
-                                Err(err) => self.log(format!("❌ {err}")),
                             }
-                        }
-                    }
-                }
+                        });
+                    });
+            });
+
+            ui.add_space(8.0);
+
+            // IPSet segmented control
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(105.0, 32.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(RichText::new("IPSet фильтр:").size(13.0).color(TEXT_SECONDARY));
+                    },
+                );
+                Frame::none()
+                    .fill(BG_TRACK)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(Margin::same(3.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for mode in [IpsetMode::Loaded, IpsetMode::None, IpsetMode::Any] {
+                                let active = self.ipset_mode == mode;
+                                let btn = egui::Button::new(
+                                    RichText::new(mode.label())
+                                        .size(12.0)
+                                        .color(if active { Color32::WHITE } else { TEXT_SECONDARY }),
+                                )
+                                .fill(if active { ACCENT_INDIGO } else { Color32::TRANSPARENT })
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(7.0))
+                                .min_size(Vec2::new(0.0, 26.0));
+                                if ui.add(btn).clicked() && !active {
+                                    if let Some(ref dir) = self.zapret_dir {
+                                        match set_ipset_mode(dir, mode) {
+                                            Ok(msg) => {
+                                                self.ipset_mode = mode;
+                                                self.log(msg);
+                                                if self.running {
+                                                    let s = self.active_strategy.clone();
+                                                    self.apply_strategy(&s);
+                                                }
+                                            }
+                                            Err(err) => self.log(format!("❌ {err}")),
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    });
             });
         });
     }
 
-    fn draw_strategies(&mut self, ui: &mut egui::Ui) {
+    fn draw_strategies(&mut self, ui: &mut Ui) {
+        let ok_count = self
+            .strategies
+            .iter()
+            .filter(|s| s.status == StrategyStatus::Ok)
+            .count();
+
         Self::card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Стратегии (general*.bat)").size(16.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Стратегии обхода (general*.bat)")
+                        .size(17.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ok_count > 0 {
+                        badge_pill(
+                            ui,
+                            &format!("Рабочих: {ok_count}"),
+                            ACCENT_EMERALD_LT,
+                            Color32::from_rgba_unmultiplied(16, 185, 129, 25),
+                            ACCENT_EMERALD,
+                        );
+                    }
+                    badge_pill(
+                        ui,
+                        &format!("Всего: {}", self.strategies.len()),
+                        TEXT_SECONDARY,
+                        BG_CARD_ALT,
+                        BORDER_SUBTLE,
+                    );
+                });
+            });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.strategy_filter)
+                        .hint_text("Поиск стратегии...")
+                        .desired_width(240.0),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.is_scanning {
                         let stop_btn = egui::Button::new(
-                            RichText::new("⏹ Остановить скан").color(Color32::WHITE).strong(),
+                            RichText::new("Остановить скан").color(Color32::WHITE).strong(),
                         )
-                        .fill(Color32::from_rgb(239, 68, 68));
+                        .fill(ACCENT_ROSE)
+                        .min_size(Vec2::new(165.0, 34.0));
                         if ui.add(stop_btn).clicked() {
                             self.stop_scan();
                         }
                     } else {
                         let scan_btn = egui::Button::new(
-                            RichText::new("⚡ Скан самых быстрых путей")
+                            RichText::new("Скан самых быстрых путей")
                                 .color(Color32::WHITE)
                                 .strong(),
                         )
-                        .fill(Color32::from_rgb(99, 102, 241));
+                        .fill(ACCENT_INDIGO)
+                        .min_size(Vec2::new(205.0, 34.0));
                         if ui.add(scan_btn).clicked() {
                             self.start_scan();
                         }
@@ -1176,11 +1745,13 @@ impl ZapretApp {
             });
 
             if self.is_scanning {
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 let (cur, tot) = self.scan_progress;
                 let frac = if tot > 0 { cur as f32 / tot as f32 } else { 0.0 };
                 ui.add(
                     egui::ProgressBar::new(frac)
+                        .fill(ACCENT_INDIGO)
+                        .show_percentage()
                         .text(format!("Проверка {cur}/{tot}: {}", self.scan_current_name)),
                 );
             }
@@ -1188,73 +1759,128 @@ impl ZapretApp {
 
         ui.add_space(10.0);
 
+        let filter_q = self.strategy_filter.trim().to_ascii_lowercase();
         let mut to_apply: Option<String> = None;
+
         Self::card_frame().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                egui::Grid::new("strategies_grid")
-                    .num_columns(5)
-                    .spacing([14.0, 8.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Стратегия").strong());
-                        ui.label(RichText::new("Статус").strong());
-                        ui.label(RichText::new("Успешно").strong());
-                        ui.label(RichText::new("Пинг").strong());
-                        ui.label(RichText::new("Действие").strong());
-                        ui.end_row();
-
-                        for (idx, item) in self.strategies.iter().enumerate() {
-                            let is_active = self.running && self.active_strategy == item.name;
-                            let title = if idx == 0 && item.passed > 0 {
-                                format!("🏆 {}", item.name)
-                            } else {
-                                item.name.clone()
-                            };
-                            ui.label(RichText::new(title).color(if is_active {
-                                Color32::from_rgb(52, 211, 153)
-                            } else {
-                                Color32::from_rgb(248, 250, 252)
-                            }));
-
-                            let (st_txt, st_col) = match item.status {
-                                StrategyStatus::Pending => ("Не проверено", Color32::from_rgb(148, 163, 184)),
-                                StrategyStatus::Testing => ("⏳ Тест...", Color32::from_rgb(129, 140, 248)),
-                                StrategyStatus::Ok => ("✅ Работает", Color32::from_rgb(16, 185, 129)),
-                                StrategyStatus::Partial => ("⚠ Частично", Color32::from_rgb(245, 158, 11)),
-                                StrategyStatus::Failed => ("❌ Не отвечает", Color32::from_rgb(239, 68, 68)),
-                                StrategyStatus::Error => ("❌ Ошибка", Color32::from_rgb(239, 68, 68)),
-                            };
-                            let st_lbl = ui.label(RichText::new(st_txt).color(st_col));
-                            if !item.error_msg.is_empty() {
-                                st_lbl.on_hover_text(&item.error_msg);
-                            }
-
-                            let avail = if item.total > 0 {
-                                format!("{}/{}", item.passed, item.total)
-                            } else {
-                                "—".into()
-                            };
-                            ui.label(avail);
-
-                            let ping_txt = item
-                                .avg_ping_ms
-                                .map(|ms| format!("{ms:.0} ms"))
-                                .unwrap_or_else(|| "—".into());
-                            ui.label(ping_txt);
-
-                            if ui
-                                .add_enabled(
-                                    !self.is_scanning,
-                                    egui::Button::new(if is_active { "Активна" } else { "Включить" }),
-                                )
-                                .clicked()
-                            {
-                                to_apply = Some(item.name.clone());
-                            }
-                            ui.end_row();
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for (idx, item) in self.strategies.iter().enumerate() {
+                        if !filter_q.is_empty() && !item.name.to_ascii_lowercase().contains(&filter_q) {
+                            continue;
                         }
-                    });
-            });
+                        let is_active = self.running && self.active_strategy == item.name;
+                        let is_best = idx == 0 && item.passed > 0 && filter_q.is_empty();
+
+                        let (row_bg, row_stroke) = if is_active {
+                            (
+                                Color32::from_rgba_unmultiplied(16, 185, 129, 24),
+                                Stroke::new(1.0_f32, ACCENT_EMERALD),
+                            )
+                        } else {
+                            (BG_CARD_ALT, Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        };
+
+                        Frame::none()
+                            .fill(row_bg)
+                            .stroke(row_stroke)
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(Margin::symmetric(12.0, 8.0))
+                            .show(ui, |ui| {
+                                let name_w = (ui.available_width() - 340.0).max(190.0);
+                                ui.horizontal(|ui| {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(name_w, 24.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            if is_best {
+                                                badge_pill(
+                                                    ui,
+                                                    "ЛУЧШАЯ",
+                                                    ACCENT_EMERALD_DARK,
+                                                    ACCENT_EMERALD_LT,
+                                                    ACCENT_EMERALD_LT,
+                                                );
+                                            }
+                                            ui.label(
+                                                RichText::new(&item.name)
+                                                    .strong()
+                                                    .color(if is_active {
+                                                        ACCENT_EMERALD_LT
+                                                    } else {
+                                                        TEXT_PRIMARY
+                                                    }),
+                                            );
+                                        },
+                                    );
+
+                                    let (st_txt, st_col) = match item.status {
+                                        StrategyStatus::Pending => ("Не проверено", TEXT_MUTED),
+                                        StrategyStatus::Testing => ("Тест...", ACCENT_INDIGO_LT),
+                                        StrategyStatus::Ok => ("Работает", ACCENT_EMERALD_LT),
+                                        StrategyStatus::Partial => ("Частично", ACCENT_AMBER),
+                                        StrategyStatus::Failed => ("Нет ответа", ACCENT_ROSE),
+                                        StrategyStatus::Error => ("Ошибка", ACCENT_ROSE),
+                                    };
+                                    let st_lbl = ui.add_sized(
+                                        Vec2::new(100.0, 22.0),
+                                        egui::Label::new(
+                                            RichText::new(st_txt).size(12.0).strong().color(st_col),
+                                        ),
+                                    );
+                                    if !item.error_msg.is_empty() {
+                                        st_lbl.on_hover_text(&item.error_msg);
+                                    }
+
+                                    let avail = if item.total > 0 {
+                                        format!("{}/{}", item.passed, item.total)
+                                    } else {
+                                        "—".into()
+                                    };
+                                    ui.add_sized(
+                                        Vec2::new(52.0, 22.0),
+                                        egui::Label::new(RichText::new(avail).color(TEXT_SECONDARY)),
+                                    );
+
+                                    let ping_txt = item
+                                        .avg_ping_ms
+                                        .map(|ms| format!("{ms:.0} ms"))
+                                        .unwrap_or_else(|| "—".into());
+                                    ui.add_sized(
+                                        Vec2::new(72.0, 22.0),
+                                        egui::Label::new(
+                                            RichText::new(ping_txt).monospace().color(TEXT_PRIMARY),
+                                        ),
+                                    );
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let btn = egui::Button::new(
+                                            RichText::new(if is_active { "Активна" } else { "Включить" })
+                                                .strong()
+                                                .size(12.0)
+                                                .color(if is_active {
+                                                    ACCENT_EMERALD_DARK
+                                                } else {
+                                                    TEXT_PRIMARY
+                                                }),
+                                        )
+                                        .fill(if is_active {
+                                            ACCENT_EMERALD_LT
+                                        } else {
+                                            Color32::from_rgb(38, 52, 79)
+                                        })
+                                        .rounding(Rounding::same(8.0))
+                                        .min_size(Vec2::new(88.0, 28.0));
+                                        if ui.add_enabled(!self.is_scanning, btn).clicked() {
+                                            to_apply = Some(item.name.clone());
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                });
         });
 
         if let Some(name) = to_apply {
@@ -1262,171 +1888,261 @@ impl ZapretApp {
         }
     }
 
-    fn draw_settings(&mut self, ui: &mut egui::Ui) {
-        Self::card_frame().show(ui, |ui| {
-            ui.label(RichText::new("Папка zapret-discord-youtube").size(15.0).strong());
-            ui.add_space(4.0);
-            let path_str = self
-                .zapret_dir
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "Не найдена".into());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(path_str).color(Color32::from_rgb(148, 163, 184)));
-                if ui.button("Выбрать папку…").clicked() {
-                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                        if has_winws_binary(&folder) {
-                            self.config.zapret_dir = folder.display().to_string();
-                            self.config.save();
-                            self.zapret_dir = Some(folder);
-                            self.refresh_dir_settings();
-                            self.log("Папка zapret обновлена");
-                        } else {
-                            self.log("❌ В выбранной папке нет bin\\winws.exe или bin\\winws2.exe");
+    fn draw_settings(&mut self, ui: &mut Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                Self::card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Ядро zapret-discord-youtube")
+                                .size(15.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let engine = detect_engine_label(self.zapret_dir.as_deref());
+                            badge_pill(ui, engine, ACCENT_INDIGO_LT, BG_CARD_ALT, BORDER_SUBTLE);
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let path_str = self
+                        .zapret_dir
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "Папка не найдена".into());
+
+                    Frame::none()
+                        .fill(BG_TRACK)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(12.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(path_str).monospace().size(12.0).color(TEXT_SECONDARY));
+                        });
+
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Выбрать папку…").clicked() {
+                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                if has_winws_binary(&folder) {
+                                    self.config.zapret_dir = folder.display().to_string();
+                                    self.config.save();
+                                    self.zapret_dir = Some(folder);
+                                    self.refresh_dir_settings();
+                                    self.log("Папка zapret обновлена");
+                                } else {
+                                    self.log("❌ В выбранной папке нет bin\\winws.exe или bin\\winws2.exe");
+                                }
+                            }
                         }
-                    }
-                }
-                let dl_btn = egui::Button::new(if self.is_downloading {
-                    "⬇ Скачивание..."
-                } else {
-                    "⬇ Скачать / Обновить zapret с GitHub"
-                });
-                if ui.add_enabled(!self.is_downloading && !self.is_scanning, dl_btn).clicked() {
-                    self.start_download_zapret();
-                }
-            });
-        });
 
-        ui.add_space(10.0);
-
-        Self::card_frame().show(ui, |ui| {
-            ui.label(RichText::new("IPSet и обновления").size(15.0).strong());
-            ui.add_space(6.0);
-            if ui.button("↻ Обновить ipset-all.txt с GitHub").clicked() {
-                if let Some(ref dir) = self.zapret_dir {
-                    match update_ipset_list(dir) {
-                        Ok(msg) => {
-                            self.ipset_mode = get_ipset_mode(dir);
-                            self.log(msg);
-                        }
-                        Err(err) => self.log(format!("❌ {err}")),
-                    }
-                }
-            }
-        });
-
-        ui.add_space(10.0);
-
-        Self::card_frame().show(ui, |ui| {
-            ui.label(
-                RichText::new("Обновление Zapret Control (GitHub)")
-                    .size(15.0)
-                    .strong(),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(&self.update_status_text)
-                    .size(12.5)
-                    .color(if self.available_update.is_some() {
-                        Color32::from_rgb(52, 211, 153)
-                    } else {
-                        Color32::from_rgb(148, 163, 184)
-                    }),
-            );
-            ui.add_space(8.0);
-            let mut do_check = false;
-            let mut do_update = false;
-            let avail_info = self.available_update.clone();
-            ui.horizontal(|ui| {
-                let chk_btn = egui::Button::new(if self.is_checking_update {
-                    "⏳ Проверка..."
-                } else {
-                    "↻ Проверить обновления"
-                });
-                if ui
-                    .add_enabled(!self.is_checking_update && !self.is_updating_app, chk_btn)
-                    .clicked()
-                {
-                    do_check = true;
-                }
-                if let Some(ref info) = avail_info {
-                    let upd_btn = egui::Button::new(
-                        RichText::new(if self.is_updating_app {
-                            "⏳ Установка..."
+                        let dl_btn = egui::Button::new(if self.is_downloading {
+                            "Скачивание zapret..."
                         } else {
-                            "⬇ Установить обновление и перезапустить"
-                        })
-                        .strong()
-                        .color(Color32::from_rgb(2, 44, 34)),
-                    )
-                    .fill(Color32::from_rgb(52, 211, 153));
+                            "Скачать / Обновить zapret с GitHub"
+                        });
+                        if ui
+                            .add_enabled(!self.is_downloading && !self.is_scanning, dl_btn)
+                            .clicked()
+                        {
+                            self.start_download_zapret();
+                        }
+
+                        if ui.button("Обновить ipset-all.txt").clicked() {
+                            if let Some(ref dir) = self.zapret_dir {
+                                match update_ipset_list(dir) {
+                                    Ok(msg) => {
+                                        self.ipset_mode = get_ipset_mode(dir);
+                                        self.log(msg);
+                                    }
+                                    Err(err) => self.log(format!("❌ {err}")),
+                                }
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                Self::card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Обновление Zapret Control (GitHub)")
+                                .size(15.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            badge_pill(
+                                ui,
+                                &format!("v{APP_VERSION}"),
+                                ACCENT_EMERALD_LT,
+                                BG_CARD_ALT,
+                                BORDER_SUBTLE,
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&self.update_status_text)
+                            .size(12.5)
+                            .color(if self.available_update.is_some() {
+                                ACCENT_EMERALD_LT
+                            } else {
+                                TEXT_SECONDARY
+                            }),
+                    );
+                    ui.add_space(8.0);
+                    let mut do_check = false;
+                    let mut do_update = false;
+                    let avail_info = self.available_update.clone();
+                    ui.horizontal_wrapped(|ui| {
+                        let chk_btn = egui::Button::new(if self.is_checking_update {
+                            "Проверка..."
+                        } else {
+                            "Проверить обновления"
+                        });
+                        if ui
+                            .add_enabled(!self.is_checking_update && !self.is_updating_app, chk_btn)
+                            .clicked()
+                        {
+                            do_check = true;
+                        }
+                        if let Some(ref info) = avail_info {
+                            let upd_btn = egui::Button::new(
+                                RichText::new(if self.is_updating_app {
+                                    "Установка..."
+                                } else {
+                                    "Установить обновление и перезапустить"
+                                })
+                                .strong()
+                                .color(ACCENT_EMERALD_DARK),
+                            )
+                            .fill(ACCENT_EMERALD_LT);
+                            if ui
+                                .add_enabled(!self.is_updating_app && !self.is_scanning, upd_btn)
+                                .clicked()
+                            {
+                                do_update = true;
+                            }
+                            ui.hyperlink_to("Открыть релиз на GitHub", &info.html_url);
+                        }
+                    });
+                    if do_check {
+                        self.start_check_app_update(false);
+                    } else if do_update {
+                        self.start_apply_app_update();
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                Self::card_frame().show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Поведение приложения")
+                            .size(15.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
                     if ui
-                        .add_enabled(!self.is_updating_app && !self.is_scanning, upd_btn)
-                        .clicked()
+                        .checkbox(&mut self.autostart, "Автозапуск программы с Windows (в трее)")
+                        .changed()
                     {
-                        do_update = true;
+                        match set_autostart(self.autostart) {
+                            Ok(msg) => self.log(msg),
+                            Err(err) => {
+                                self.log(format!("❌ {err}"));
+                                self.autostart = is_autostart_enabled();
+                            }
+                        }
                     }
-                    ui.hyperlink_to("Открыть на GitHub", &info.html_url);
-                }
+                    if ui
+                        .checkbox(
+                            &mut self.config.auto_start_zapret,
+                            "Автоматически включать Запрет при запуске программы",
+                        )
+                        .changed()
+                    {
+                        self.config.save();
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.config.minimize_to_tray,
+                            "Сворачивать в трей при закрытии окна",
+                        )
+                        .changed()
+                    {
+                        self.config.save();
+                    }
+                });
             });
-            if do_check {
-                self.start_check_app_update(false);
-            } else if do_update {
-                self.start_apply_app_update();
-            }
-        });
-
-        ui.add_space(10.0);
-
-        Self::card_frame().show(ui, |ui| {
-            ui.label(RichText::new("Поведение приложения").size(15.0).strong());
-            ui.add_space(6.0);
-            if ui.checkbox(&mut self.autostart, "Автозапуск программы с Windows").changed() {
-                match set_autostart(self.autostart) {
-                    Ok(msg) => self.log(msg),
-                    Err(err) => {
-                        self.log(format!("❌ {err}"));
-                        self.autostart = is_autostart_enabled();
-                    }
-                }
-            }
-            if ui
-                .checkbox(
-                    &mut self.config.auto_start_zapret,
-                    "Автоматически включать Запрет при запуске",
-                )
-                .changed()
-            {
-                self.config.save();
-            }
-            if ui
-                .checkbox(&mut self.config.minimize_to_tray, "Сворачивать в трей при закрытии")
-                .changed()
-            {
-                self.config.save();
-            }
-        });
     }
 
-    fn draw_logs(&mut self, ui: &mut egui::Ui) {
+    fn draw_logs(&mut self, ui: &mut Ui) {
+        let mut copy_clicked = false;
+        let just_copied = self
+            .copied_log_until
+            .map(|t| Instant::now() < t)
+            .unwrap_or(false);
+
         Self::card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Журнал событий").size(15.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Журнал событий")
+                        .size(16.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Очистить").clicked() {
                         self.logs.clear();
                     }
+                    if ui
+                        .button(if just_copied { "Скопировано!" } else { "Копировать" })
+                        .clicked()
+                    {
+                        copy_clicked = true;
+                    }
                 });
             });
             ui.add_space(8.0);
-            egui::ScrollArea::vertical()
-                .stick_to_bottom(true)
+
+            Frame::none()
+                .fill(BG_TRACK)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(Margin::same(12.0))
                 .show(ui, |ui| {
-                    for line in &self.logs {
-                        ui.label(RichText::new(line).monospace().size(12.0));
-                    }
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            for line in &self.logs {
+                                let col = if line.contains("❌") {
+                                    ACCENT_ROSE
+                                } else if line.contains("⚠") || line.contains("⏹") {
+                                    ACCENT_AMBER
+                                } else if line.contains("✅") || line.contains("🏆") {
+                                    ACCENT_EMERALD_LT
+                                } else if line.contains("⚡") || line.contains("🎉") {
+                                    ACCENT_INDIGO_LT
+                                } else {
+                                    Color32::from_rgb(203, 213, 225)
+                                };
+                                ui.label(RichText::new(line).monospace().size(12.0).color(col));
+                            }
+                        });
                 });
         });
+
+        if copy_clicked {
+            ui.ctx().copy_text(self.logs.join("\n"));
+            self.copied_log_until = Some(Instant::now() + Duration::from_secs(2));
+        }
     }
 }
 
@@ -1446,12 +2162,12 @@ impl eframe::App for ZapretApp {
 
         egui::SidePanel::left("sidebar")
             .resizable(false)
-            .exact_width(205.0)
+            .exact_width(225.0)
             .frame(
-                egui::Frame::none()
-                    .fill(Color32::from_rgb(15, 23, 42))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 41, 59)))
-                    .inner_margin(egui::Margin::same(12.0)),
+                Frame::none()
+                    .fill(BG_SIDEBAR)
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(24, 34, 54)))
+                    .inner_margin(Margin::same(14.0)),
             )
             .show(ctx, |ui| {
                 self.draw_sidebar(ui);
@@ -1459,9 +2175,9 @@ impl eframe::App for ZapretApp {
 
         egui::CentralPanel::default()
             .frame(
-                egui::Frame::none()
-                    .fill(Color32::from_rgb(11, 15, 23))
-                    .inner_margin(egui::Margin::same(16.0)),
+                Frame::none()
+                    .fill(BG_CANVAS)
+                    .inner_margin(Margin::same(18.0)),
             )
             .show(ctx, |ui| match self.tab {
                 Tab::Dashboard => self.draw_dashboard(ui),
@@ -1475,10 +2191,11 @@ impl eframe::App for ZapretApp {
             || self.is_downloading
             || self.is_checking_update
             || self.is_updating_app
+            || self.running
         {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(80));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(500));
+            ctx.request_repaint_after(Duration::from_millis(400));
         }
     }
 }
@@ -1497,8 +2214,8 @@ fn load_window_icon() -> Option<egui::IconData> {
 fn main() -> eframe::Result<()> {
     let start_minimized = std::env::args().any(|a| a == "--minimized");
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([920.0, 620.0])
-        .with_min_inner_size([780.0, 520.0])
+        .with_inner_size([960.0, 640.0])
+        .with_min_inner_size([900.0, 580.0])
         .with_visible(!start_minimized);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));

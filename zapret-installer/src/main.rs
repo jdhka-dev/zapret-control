@@ -439,23 +439,66 @@ struct InstallerApp {
     installed_exe: Option<PathBuf>,
     cleanup_pending: Option<(PathBuf, bool)>,
     cleanup_triggered: bool,
+    logo_tex: Option<egui::TextureHandle>,
     rx: Option<Receiver<WorkerEvent>>,
+}
+
+fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let windir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let fonts_dir = windir.join("Fonts");
+    let mut prop_names = Vec::new();
+    if let Ok(bytes) = fs::read(fonts_dir.join("segoeui.ttf")) {
+        fonts
+            .font_data
+            .insert("segoe_ui".to_owned(), egui::FontData::from_owned(bytes).into());
+        prop_names.push("segoe_ui".to_owned());
+    }
+    if let Ok(bytes) = fs::read(fonts_dir.join("seguisym.ttf")) {
+        fonts
+            .font_data
+            .insert("segoe_sym".to_owned(), egui::FontData::from_owned(bytes).into());
+        prop_names.push("segoe_sym".to_owned());
+    }
+    if !prop_names.is_empty() {
+        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            for (i, name) in prop_names.into_iter().enumerate() {
+                list.insert(i, name);
+            }
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(EMBEDDED_PNG).ok()?.into_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    Some(ctx.load_texture("setup_logo", color_img, egui::TextureOptions::LINEAR))
 }
 
 impl InstallerApp {
     fn new(cc: &eframe::CreationContext<'_>, is_uninstall: bool) -> Self {
+        configure_fonts(&cc.egui_ctx);
+        let logo_tex = load_logo_texture(&cc.egui_ctx);
+        let mut style = (*cc.egui_ctx.style()).clone();
+        style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+        style.spacing.button_padding = Vec2::new(12.0, 7.0);
         let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(11, 15, 23);
-        visuals.window_fill = Color32::from_rgb(11, 15, 23);
-        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(19, 26, 38);
+        visuals.panel_fill = Color32::from_rgb(8, 12, 20);
+        visuals.window_fill = Color32::from_rgb(8, 12, 20);
+        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(17, 24, 39);
         visuals.widgets.noninteractive.bg_stroke =
-            Stroke::new(1.0_f32, Color32::from_rgb(34, 45, 64));
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 41, 59);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(51, 65, 85);
-        visuals.widgets.inactive.rounding = Rounding::same(8.0);
-        visuals.widgets.hovered.rounding = Rounding::same(8.0);
+            Stroke::new(1.0_f32, Color32::from_rgb(33, 45, 69));
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(22, 31, 49);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 49, 75);
+        visuals.widgets.inactive.rounding = Rounding::same(9.0);
+        visuals.widgets.hovered.rounding = Rounding::same(9.0);
         visuals.selection.bg_fill = Color32::from_rgb(99, 102, 241);
-        cc.egui_ctx.set_visuals(visuals);
+        style.visuals = visuals;
+        cc.egui_ctx.set_style(style);
 
         let dir = if is_uninstall {
             find_installed_dir()
@@ -481,6 +524,7 @@ impl InstallerApp {
             installed_exe: None,
             cleanup_pending: None,
             cleanup_triggered: false,
+            logo_tex,
             rx: None,
         }
     }
@@ -572,34 +616,42 @@ impl eframe::App for InstallerApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(11, 15, 23))
+                    .fill(Color32::from_rgb(8, 12, 20))
                     .inner_margin(egui::Margin::same(22.0)),
             )
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(if self.is_uninstall {
-                        "Удаление Zapret Control"
-                    } else {
-                        "Установка Zapret Control"
-                    })
-                    .size(22.0)
-                    .strong()
-                    .color(Color32::from_rgb(248, 250, 252)),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "Версия v{APP_VERSION} • GUI-менеджер для обхода DPI (Windows x64)"
-                    ))
-                    .size(12.5)
-                    .color(Color32::from_rgb(148, 163, 184)),
-                );
+                ui.horizontal(|ui| {
+                    if let Some(ref tex) = self.logo_tex {
+                        ui.add(egui::Image::new((tex.id(), Vec2::splat(42.0))));
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new(if self.is_uninstall {
+                                "Удаление Zapret Control"
+                            } else {
+                                "Установка Zapret Control"
+                            })
+                            .size(21.0)
+                            .strong()
+                            .color(Color32::from_rgb(248, 250, 252)),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Версия v{APP_VERSION} • GUI-менеджер для обхода DPI (Windows x64)"
+                            ))
+                            .size(12.5)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    });
+                });
                 ui.add_space(16.0);
 
                 let card = egui::Frame::none()
-                    .fill(Color32::from_rgb(19, 26, 38))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 45, 64)))
-                    .rounding(Rounding::same(12.0))
-                    .inner_margin(egui::Margin::same(16.0));
+                    .fill(Color32::from_rgb(17, 24, 39))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(33, 45, 69)))
+                    .rounding(Rounding::same(14.0))
+                    .inner_margin(egui::Margin::same(18.0));
 
                 match self.stage {
                     Stage::Options => {
@@ -718,9 +770,9 @@ impl eframe::App for InstallerApp {
                         card.show(ui, |ui| {
                             ui.label(
                                 RichText::new(if self.is_uninstall {
-                                    "✅ Zapret Control полностью удалён с компьютера."
+                                    "Zapret Control полностью удалён с компьютера."
                                 } else {
-                                    "✅ Zapret Control успешно установлен!"
+                                    "Zapret Control успешно установлен!"
                                 })
                                 .size(16.0)
                                 .strong()
@@ -770,7 +822,7 @@ impl eframe::App for InstallerApp {
                     Stage::Failed => {
                         card.show(ui, |ui| {
                             ui.label(
-                                RichText::new("❌ Ошибка")
+                                RichText::new("Ошибка")
                                     .size(16.0)
                                     .strong()
                                     .color(Color32::from_rgb(239, 68, 68)),
