@@ -304,14 +304,13 @@ fn draw_wave_activity(painter: &egui::Painter, rect: Rect, time: f32, activity: 
 }
 
 fn badge_pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, border: Color32) {
-    Frame::none()
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .rounding(Rounding::same(99.0))
-        .inner_margin(Margin::symmetric(10.0, 3.0))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.5).strong().color(fg));
-        });
+    let font_id = egui::FontId::proportional(11.5);
+    let galley = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font_id, fg));
+    let size = Vec2::new(galley.size().x + 20.0, galley.size().y + 8.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    p.rect(rect, 99.0, bg, Stroke::new(1.0_f32, border));
+    p.galley(rect.min + Vec2::new(10.0, 4.0), galley, fg);
 }
 
 struct ZapretApp {
@@ -1220,6 +1219,20 @@ impl ZapretApp {
                                 .color(TEXT_MUTED),
                         );
                     });
+                    let tg = ui.add(
+                        egui::Label::new(
+                            RichText::new("by @L0kme")
+                                .size(10.5)
+                                .color(TEXT_MUTED),
+                        )
+                        .sense(Sense::click()),
+                    );
+                    if tg.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if tg.on_hover_text("Telegram: @L0kme").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab("https://t.me/L0kme"));
+                    }
                 });
             });
 
@@ -1859,6 +1872,7 @@ impl ZapretApp {
                         .map(|t| t.elapsed().as_secs_f32())
                         .unwrap_or(1.0);
                     ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                         for (idx, (name, ms)) in self.last_ping_details.iter().enumerate() {
                             let delay = (idx as f32) * 0.045;
                             let local_t = ((ping_elapsed - delay) / 0.22).clamp(0.0, 1.0);
