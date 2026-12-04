@@ -1252,7 +1252,9 @@ impl ZapretApp {
                 .find(|(id, _)| *id == ev.id)
                 .cloned()
             {
-                self.apply_strategy(&strat_name);
+                if !self.is_scanning {
+                    self.apply_strategy(&strat_name);
+                }
             }
         }
 
@@ -2213,7 +2215,8 @@ impl ZapretApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let rust_ready = self.game_filter == GameFilterMode::All
-                        && self.ipset_mode == IpsetMode::Any;
+                        && self.ipset_mode == IpsetMode::Any
+                        && self.user_domains.iter().any(|d| d == "facepunch.com");
                     let btn = egui::Button::new(
                         RichText::new(if rust_ready {
                             "🎮 Фикс для Rust (активен)"
@@ -2594,7 +2597,7 @@ impl ZapretApp {
                             .rounding(Rounding::same(10.0))
                             .inner_margin(Margin::symmetric(12.0, 8.0))
                             .show(ui, |ui| {
-                                let name_w = (ui.available_width() - 340.0).max(190.0);
+                                let name_w = (ui.available_width() - 425.0).max(150.0);
                                 ui.horizontal(|ui| {
                                     ui.allocate_ui_with_layout(
                                         Vec2::new(name_w, 24.0),
@@ -2633,7 +2636,7 @@ impl ZapretApp {
                                     };
                                     let st_lbl = ui
                                         .allocate_ui_with_layout(
-                                            Vec2::new(100.0, 22.0),
+                                            Vec2::new(88.0, 22.0),
                                             Layout::left_to_right(Align::Center),
                                             |ui| {
                                                 if is_testing {
@@ -2700,7 +2703,7 @@ impl ZapretApp {
                                         .map(|ms| format!("{ms:.0} ms"))
                                         .unwrap_or_else(|| "—".into());
                                     ui.add_sized(
-                                        Vec2::new(72.0, 22.0),
+                                        Vec2::new(62.0, 22.0),
                                         egui::Label::new(
                                             RichText::new(ping_txt).monospace().color(TEXT_PRIMARY),
                                         ),
