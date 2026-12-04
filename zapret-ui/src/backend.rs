@@ -856,7 +856,7 @@ pub fn is_another_instance_running() -> bool {
     })
 }
 
-pub fn stop_zapret() -> Result<String, String> {
+fn stop_zapret_internal(unload_driver: bool) -> Result<String, String> {
     let _ = Command::new("sc")
         .args(["stop", "zapret"])
         .creation_flags(CREATE_NO_WINDOW)
@@ -879,28 +879,33 @@ pub fn stop_zapret() -> Result<String, String> {
         .status();
 
     // Fallback via sysinfo
-    let mut sys = System::new();
-    sys.refresh_processes(ProcessesToUpdate::All, true);
-    for proc in sys.processes().values() {
-        let name = proc.name().to_string_lossy().to_lowercase();
-        if name == "winws.exe" || name == "winws2.exe" {
-            proc.kill();
+    let lock = PROCESS_SYS.get_or_init(|| Mutex::new(System::new()));
+    if let Ok(mut sys) = lock.lock() {
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+        for proc in sys.processes().values() {
+            let name = proc.name().to_string_lossy().to_lowercase();
+            if name == "winws.exe" || name == "winws2.exe" {
+                proc.kill();
+            }
         }
     }
 
     let start_wait = Instant::now();
     while is_winws_running() && start_wait.elapsed() < Duration::from_millis(2000) {
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(80));
     }
 
-    // Unload WinDivert kernel driver so filtering stops completely
-    for drv in ["WinDivert", "WinDivert14"] {
-        let _ = Command::new("sc")
-            .args(["stop", drv])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    if unload_driver {
+        // Unload WinDivert only on full stop/exit; unloading between strategy switches causes
+        // "The object is referenced by other objects so cannot be deleted" (STOP_PENDING race).
+        for drv in ["WinDivert", "WinDivert14"] {
+            let _ = Command::new("sc")
+                .args(["stop", drv])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 
     if is_winws_running() {
@@ -908,6 +913,10 @@ pub fn stop_zapret() -> Result<String, String> {
     } else {
         Ok("Запрет остановлен".to_string())
     }
+}
+
+pub fn stop_zapret() -> Result<String, String> {
+    stop_zapret_internal(true)
 }
 
 pub fn start_zapret(zapret_dir: &Path, strategy_name: &str) -> Result<(Child, String), String> {
@@ -928,7 +937,7 @@ pub fn start_zapret(zapret_dir: &Path, strategy_name: &str) -> Result<(Child, St
         .to_string();
 
     ensure_user_lists(zapret_dir);
-    let _ = stop_zapret();
+    let _ = stop_zapret_internal(false);
 
     let (exe_path, args) = parse_bat_args(zapret_dir, &target_bat)?;
     if !exe_path.is_file() {
@@ -936,43 +945,51 @@ pub fn start_zapret(zapret_dir: &Path, strategy_name: &str) -> Result<(Child, St
     }
 
     let err_log_path = std::env::temp_dir().join("zapret_winws_err.log");
-    let (stdout_cfg, stderr_cfg) = match fs::File::create(&err_log_path) {
-        Ok(f) => {
-            let f2 = f.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null());
-            (Stdio::from(f), f2)
-        }
-        Err(_) => (Stdio::null(), Stdio::null()),
-    };
+    for attempt in 0..2 {
+        let (stdout_cfg, stderr_cfg) = match fs::File::create(&err_log_path) {
+            Ok(f) => {
+                let f2 = f.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null());
+                (Stdio::from(f), f2)
+            }
+            Err(_) => (Stdio::null(), Stdio::null()),
+        };
 
-    let mut child = Command::new(&exe_path)
-        .args(&args)
-        .current_dir(zapret_dir.join("bin"))
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(stdout_cfg)
-        .stderr(stderr_cfg)
-        .spawn()
-        .map_err(|e| format!("Ошибка запуска {}: {e}", chosen_name))?;
+        let mut child = Command::new(&exe_path)
+            .args(&args)
+            .current_dir(zapret_dir.join("bin"))
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg)
+            .spawn()
+            .map_err(|e| format!("Ошибка запуска {}: {e}", chosen_name))?;
 
-    std::thread::sleep(Duration::from_millis(550));
-    if let Ok(Some(status)) = child.try_wait() {
-        let details = fs::read_to_string(&err_log_path)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if details.is_empty() {
+        std::thread::sleep(Duration::from_millis(550));
+        if let Ok(Some(status)) = child.try_wait() {
+            let details = fs::read_to_string(&err_log_path)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if attempt == 0 && details.to_ascii_lowercase().contains("cannot be deleted") {
+                std::thread::sleep(Duration::from_millis(600));
+                continue;
+            }
+            if details.is_empty() {
+                return Err(format!(
+                    "winws.exe завершился сразу (код {:?}). Проверьте права администратора.",
+                    status.code()
+                ));
+            }
             return Err(format!(
-                "winws.exe завершился сразу (код {:?}). Проверьте права администратора.",
-                status.code()
+                "winws.exe завершился (код {:?}): {}",
+                status.code(),
+                details
             ));
         }
-        return Err(format!(
-            "winws.exe завершился (код {:?}): {}",
-            status.code(),
-            details
-        ));
+
+        return Ok((child, chosen_name));
     }
 
-    Ok((child, chosen_name))
+    Err("Не удалось запустить winws.exe после повторной попытки".to_string())
 }
 
 pub fn load_scan_targets(zapret_dir: Option<&Path>) -> Vec<ScanTarget> {
