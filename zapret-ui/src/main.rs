@@ -2711,7 +2711,7 @@ impl ZapretApp {
 
                     let mut submit_domain = false;
                     ui.horizontal(|ui| {
-                        let input_w = (ui.available_width() - 140.0).max(180.0);
+                        let input_w = (ui.available_width() - 252.0).max(140.0);
                         let resp = ui.add_sized(
                             Vec2::new(input_w, 32.0),
                             egui::TextEdit::singleline(&mut self.custom_domain_input)
