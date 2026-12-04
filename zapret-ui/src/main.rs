@@ -9,14 +9,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use backend::{
-    add_user_domain, benchmark_detailed, check_app_update_fast, cleanup_old_self_update,
-    download_and_apply_app_update_with_progress, download_latest_zapret,
-    ensure_all_blocked_sites_enabled, find_zapret_dir, get_game_filter, get_ipset_mode,
-    has_winws_binary, is_another_instance_running, is_autostart_enabled, is_winws_running,
-    list_strategies, list_user_domains,
-    load_quick_check_targets, remove_user_domain, scan_all_strategies, set_autostart,
-    set_game_filter, set_ipset_mode, start_zapret, stop_zapret, test_single_domain,
-    update_ipset_list, AppConfig,
+    add_user_domain, benchmark_detailed, benchmark_with_groups, check_app_update_fast,
+    cleanup_old_self_update, detect_conflicts, download_and_apply_app_update_with_progress,
+    download_latest_zapret, ensure_all_blocked_sites_enabled, find_zapret_dir, get_game_filter,
+    get_ipset_mode, has_winws_binary, is_another_instance_running, is_autostart_enabled,
+    is_winws_running, list_strategies, list_user_domains, load_quick_check_targets,
+    load_scan_targets, remove_user_domain, scan_all_strategies, set_autostart, set_game_filter,
+    set_ipset_mode, start_zapret, stop_zapret, test_single_domain, update_ipset_list, AppConfig,
     AppUpdateEvent, AppUpdateInfo, CachedScanResult, GameFilterMode, IpsetMode, ScanEvent,
     StrategyResult, StrategyStatus, UpdateCheckOutcome, DISPLAY_VERSION,
 };
@@ -25,7 +24,7 @@ use eframe::egui::{
     self, Align, Color32, FontData, FontDefinitions, FontFamily, Frame, Id, Layout, Margin, Pos2,
     Rect, RichText, Rounding, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon as TrayIconData, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 // Color tokens
@@ -375,6 +374,13 @@ struct ZapretApp {
     domain_test_rx: Option<Receiver<Result<(String, f64), String>>>,
     domain_test_status: Option<(bool, String)>,
 
+    // Conflicts & Watchdog
+    conflicts: Vec<String>,
+    conflicts_rx: Option<Receiver<Vec<String>>>,
+    watchdog_last_check: Instant,
+    watchdog_rx: Option<Receiver<usize>>,
+    watchdog_fail_streak: u8,
+
     // Logs
     logs: Vec<String>,
     copied_log_until: Option<Instant>,
@@ -382,6 +388,8 @@ struct ZapretApp {
     // Tray
     tray_icon: Option<TrayIcon>,
     tray_toggle_item: MenuItem,
+    tray_strategy_submenu: Submenu,
+    tray_strategy_items: Vec<(tray_icon::menu::MenuId, String)>,
     tray_toggle_id: tray_icon::menu::MenuId,
     tray_scan_id: tray_icon::menu::MenuId,
     tray_show_id: tray_icon::menu::MenuId,
@@ -425,6 +433,7 @@ impl ZapretApp {
             None,
         );
         let item_scan = MenuItem::new("Скан самых быстрых путей", true, None);
+        let strategy_submenu = Submenu::new("Выбрать стратегию", true);
         let item_show = MenuItem::new("Открыть окно", true, None);
         let item_exit = MenuItem::new("Выход", true, None);
 
@@ -435,6 +444,7 @@ impl ZapretApp {
 
         let _ = menu.append(&item_toggle);
         let _ = menu.append(&item_scan);
+        let _ = menu.append(&strategy_submenu);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_show);
         let _ = menu.append(&item_exit);
@@ -497,10 +507,17 @@ impl ZapretApp {
             is_testing_domain: false,
             domain_test_rx: None,
             domain_test_status: None,
+            conflicts: Vec::new(),
+            conflicts_rx: None,
+            watchdog_last_check: Instant::now(),
+            watchdog_rx: None,
+            watchdog_fail_streak: 0,
             logs: Vec::new(),
             copied_log_until: None,
             tray_icon,
             tray_toggle_item: item_toggle,
+            tray_strategy_submenu: strategy_submenu,
+            tray_strategy_items: Vec::new(),
             tray_toggle_id,
             tray_scan_id,
             tray_show_id,
@@ -532,6 +549,7 @@ impl ZapretApp {
             app.start_download_zapret();
         }
         app.start_check_app_update(true);
+        app.start_conflict_check();
         app
     }
 
@@ -603,7 +621,7 @@ impl ZapretApp {
                 .to_string_lossy()
                 .to_string();
             let cached = self.config.scan_results.get(&name);
-            let (status, passed, total, avg_ping_ms) = if let Some(c) = cached {
+            let (status, passed, total, avg_ping_ms, discord_ok, youtube_ok) = if let Some(c) = cached {
                 let st = match c.status.as_str() {
                     "ok" => StrategyStatus::Ok,
                     "partial" => StrategyStatus::Partial,
@@ -611,9 +629,9 @@ impl ZapretApp {
                     "error" => StrategyStatus::Error,
                     _ => StrategyStatus::Pending,
                 };
-                (st, c.passed, c.total, c.avg_ping_ms)
+                (st, c.passed, c.total, c.avg_ping_ms, c.discord_ok, c.youtube_ok)
             } else {
-                (StrategyStatus::Pending, 0, 0, None)
+                (StrategyStatus::Pending, 0, 0, None, None, None)
             };
             self.strategies.push(StrategyResult {
                 name,
@@ -621,9 +639,56 @@ impl ZapretApp {
                 passed,
                 total,
                 avg_ping_ms,
+                discord_ok,
+                youtube_ok,
                 error_msg: String::new(),
             });
         }
+        self.rebuild_tray_strategies();
+    }
+
+    fn rebuild_tray_strategies(&mut self) {
+        while let Some(item) = self.tray_strategy_submenu.remove_at(0) {
+            drop(item);
+        }
+        self.tray_strategy_items.clear();
+
+        let mut ranked: Vec<StrategyResult> = self.strategies.clone();
+        ranked.sort_by(|a, b| {
+            b.passed.cmp(&a.passed).then_with(|| {
+                let pa = a.avg_ping_ms.unwrap_or(999_999.0);
+                let pb = b.avg_ping_ms.unwrap_or(999_999.0);
+                pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
+
+        for item in ranked.into_iter().take(5) {
+            let mark = if self.active_strategy == item.name {
+                "✓ "
+            } else {
+                ""
+            };
+            let label = match item.avg_ping_ms {
+                Some(ms) if item.passed > 0 => format!("{mark}{} ({ms:.0} ms)", item.name),
+                _ => format!("{mark}{}", item.name),
+            };
+            let menu_item = MenuItem::new(label, true, None);
+            let id = menu_item.id().clone();
+            if self.tray_strategy_submenu.append(&menu_item).is_ok() {
+                self.tray_strategy_items.push((id, item.name));
+            }
+        }
+    }
+
+    fn start_conflict_check(&mut self) {
+        if self.conflicts_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.conflicts_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(detect_conflicts());
+        });
     }
 
     fn refresh_process_state(&mut self) {
@@ -700,6 +765,7 @@ impl ZapretApp {
                 self.active_strategy = chosen.clone();
                 self.config.last_strategy = chosen.clone();
                 self.config.save();
+                self.rebuild_tray_strategies();
                 self.log(format!("✅ Запущена стратегия: {chosen}"));
             }
             Err(err) => {
@@ -868,10 +934,13 @@ impl ZapretApp {
                                 passed: r.passed,
                                 total: r.total,
                                 avg_ping_ms: r.avg_ping_ms,
+                                discord_ok: r.discord_ok,
+                                youtube_ok: r.youtube_ok,
                             },
                         );
                     }
                     self.config.save();
+                    self.rebuild_tray_strategies();
 
                     if cancelled {
                         self.log("⏹ Сканирование отменено.");
@@ -1155,7 +1224,84 @@ impl ZapretApp {
                 self.tray_icon = None;
                 let _ = stop_zapret();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if let Some((_, strat_name)) = self
+                .tray_strategy_items
+                .iter()
+                .find(|(id, _)| *id == ev.id)
+                .cloned()
+            {
+                self.apply_strategy(&strat_name);
             }
+        }
+
+        // Poll conflict detector
+        if let Some(ref rx) = self.conflicts_rx {
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.conflicts_rx = None;
+                    for c in &found {
+                        self.log(format!("⚠ Конфликт: {c}"));
+                    }
+                    self.conflicts = found;
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.conflicts_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Watchdog: auto-switch strategy if connection drops while running
+        if let Some(ref rx) = self.watchdog_rx {
+            match rx.try_recv() {
+                Ok(passed) => {
+                    self.watchdog_rx = None;
+                    if passed == 0 && self.running && self.config.watchdog_enabled && !self.is_scanning {
+                        self.watchdog_fail_streak = self.watchdog_fail_streak.saturating_add(1);
+                        if self.watchdog_fail_streak >= 2 {
+                            self.watchdog_fail_streak = 0;
+                            let next = self
+                                .strategies
+                                .iter()
+                                .find(|s| s.name != self.active_strategy && s.passed > 0)
+                                .or_else(|| self.strategies.iter().find(|s| s.name != self.active_strategy))
+                                .map(|s| s.name.clone());
+                            if let Some(next_name) = next {
+                                self.log(format!(
+                                    "🛡 Watchdog: нет ответа на {}, переключаюсь на {next_name}",
+                                    self.active_strategy
+                                ));
+                                self.apply_strategy(&next_name);
+                            }
+                        }
+                    } else {
+                        self.watchdog_fail_streak = 0;
+                    }
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.watchdog_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if self.running
+            && self.config.watchdog_enabled
+            && !self.is_scanning
+            && !self.is_pinging
+            && self.watchdog_rx.is_none()
+            && self.watchdog_last_check.elapsed() >= Duration::from_secs(30)
+        {
+            self.watchdog_last_check = Instant::now();
+            let targets = load_scan_targets(self.zapret_dir.as_deref());
+            let (tx, rx) = channel();
+            self.watchdog_rx = Some(rx);
+            std::thread::spawn(move || {
+                let (passed, _, _, _, _) = benchmark_with_groups(&targets);
+                let _ = tx.send(passed);
+            });
         }
 
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
@@ -1728,6 +1874,38 @@ impl ZapretApp {
                     );
                 });
             ui.add_space(10.0);
+        }
+
+        if !self.conflicts.is_empty() {
+            let mut recheck = false;
+            Frame::none()
+                .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 20))
+                .stroke(Stroke::new(1.0_f32, ACCENT_AMBER))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(Margin::symmetric(16.0, 10.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("⚠ Обнаружены возможные конфликты:")
+                                    .strong()
+                                    .color(ACCENT_AMBER),
+                            );
+                            for c in &self.conflicts {
+                                ui.label(RichText::new(format!("• {c}")).size(12.0).color(TEXT_PRIMARY));
+                            }
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Перепроверить").clicked() {
+                                recheck = true;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(10.0);
+            if recheck {
+                self.start_conflict_check();
+            }
         }
 
         // Animated Hero Control Card
@@ -2431,8 +2609,31 @@ impl ZapretApp {
                                         "—".into()
                                     };
                                     ui.add_sized(
-                                        Vec2::new(52.0, 22.0),
+                                        Vec2::new(46.0, 22.0),
                                         egui::Label::new(RichText::new(avail).color(TEXT_SECONDARY)),
+                                    );
+
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(82.0, 22.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            if let Some(ds) = item.discord_ok {
+                                                let (t, c) = if ds {
+                                                    ("DS✓", ACCENT_EMERALD_LT)
+                                                } else {
+                                                    ("DS✗", ACCENT_ROSE)
+                                                };
+                                                ui.label(RichText::new(t).size(11.5).strong().color(c));
+                                            }
+                                            if let Some(yt) = item.youtube_ok {
+                                                let (t, c) = if yt {
+                                                    ("YT✓", ACCENT_EMERALD_LT)
+                                                } else {
+                                                    ("YT✗", ACCENT_ROSE)
+                                                };
+                                                ui.label(RichText::new(t).size(11.5).strong().color(c));
+                                            }
+                                        },
                                     );
 
                                     let ping_txt = item
@@ -2667,6 +2868,15 @@ impl ZapretApp {
                         .checkbox(
                             &mut self.config.minimize_to_tray,
                             "Сворачивать в трей при закрытии окна",
+                        )
+                        .changed()
+                    {
+                        self.config.save();
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.config.watchdog_enabled,
+                            "Авто-переключение при отвале (Watchdog, проверка каждые 30 сек)",
                         )
                         .changed()
                     {

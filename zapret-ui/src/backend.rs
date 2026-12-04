@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use sysinfo::{ProcessesToUpdate, System};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DISPLAY_VERSION: &str = "1.0.8.5";
+pub const DISPLAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 const CONFIG_FILENAME: &str = "zapret_gui_config.json";
 const TASK_NAME: &str = "ZapretControlRust";
@@ -81,11 +81,27 @@ impl IpsetMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CachedScanResult {
     pub status: String,
     pub passed: usize,
     pub total: usize,
     pub avg_ping_ms: Option<f64>,
+    pub discord_ok: Option<bool>,
+    pub youtube_ok: Option<bool>,
+}
+
+impl Default for CachedScanResult {
+    fn default() -> Self {
+        Self {
+            status: "pending".to_string(),
+            passed: 0,
+            total: 0,
+            avg_ping_ms: None,
+            discord_ok: None,
+            youtube_ok: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +111,7 @@ pub struct AppConfig {
     pub last_strategy: String,
     pub minimize_to_tray: bool,
     pub auto_start_zapret: bool,
+    pub watchdog_enabled: bool,
     pub unlock_all_sites_applied: bool,
     pub scan_results: HashMap<String, CachedScanResult>,
 }
@@ -106,6 +123,7 @@ impl Default for AppConfig {
             last_strategy: "general.bat".to_string(),
             minimize_to_tray: true,
             auto_start_zapret: false,
+            watchdog_enabled: false,
             unlock_all_sites_applied: false,
             scan_results: HashMap::new(),
         }
@@ -160,6 +178,8 @@ pub struct StrategyResult {
     pub passed: usize,
     pub total: usize,
     pub avg_ping_ms: Option<f64>,
+    pub discord_ok: Option<bool>,
+    pub youtube_ok: Option<bool>,
     pub error_msg: String,
 }
 
@@ -1024,20 +1044,106 @@ pub fn benchmark_detailed(targets: &[ScanTarget]) -> Vec<(String, Option<f64>)> 
     out.into_iter().map(|(_, name, ms)| (name, ms)).collect()
 }
 
-pub fn benchmark_current_connection(targets: &[ScanTarget]) -> (usize, usize, Option<f64>) {
+pub fn benchmark_with_groups(
+    targets: &[ScanTarget],
+) -> (usize, usize, Option<f64>, Option<bool>, Option<bool>) {
     let total = targets.len();
     if total == 0 {
-        return (0, 0, None);
+        return (0, 0, None, None, None);
     }
     let detailed = benchmark_detailed(targets);
-    let vals: Vec<f64> = detailed.into_iter().filter_map(|(_, ms)| ms).collect();
+    let mut vals = Vec::new();
+    let mut ds_total = 0usize;
+    let mut ds_pass = 0usize;
+    let mut yt_total = 0usize;
+    let mut yt_pass = 0usize;
+
+    for (target, (_, ms)) in targets.iter().zip(detailed.iter()) {
+        if target.group == "discord" {
+            ds_total += 1;
+            if ms.is_some() {
+                ds_pass += 1;
+            }
+        } else if target.group == "youtube" {
+            yt_total += 1;
+            if ms.is_some() {
+                yt_pass += 1;
+            }
+        }
+        if let Some(v) = ms {
+            vals.push(*v);
+        }
+    }
+
     let passed = vals.len();
     let avg = if passed > 0 {
         Some(vals.iter().sum::<f64>() / passed as f64)
     } else {
         None
     };
+    let discord_ok = if ds_total > 0 { Some(ds_pass > 0) } else { None };
+    let youtube_ok = if yt_total > 0 { Some(yt_pass > 0) } else { None };
+    (passed, total, avg, discord_ok, youtube_ok)
+}
+
+#[allow(dead_code)]
+pub fn benchmark_current_connection(targets: &[ScanTarget]) -> (usize, usize, Option<f64>) {
+    let (passed, total, avg, _, _) = benchmark_with_groups(targets);
     (passed, total, avg)
+}
+
+pub fn detect_conflicts() -> Vec<String> {
+    let mut conflicts = Vec::new();
+
+    // 1. Check running goodbyedpi.exe
+    let lock = PROCESS_SYS.get_or_init(|| Mutex::new(System::new()));
+    if let Ok(mut sys) = lock.lock() {
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+        if sys.processes().values().any(|p| {
+            p.name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("goodbyedpi")
+        }) {
+            conflicts.push("Запущен GoodbyeDPI — возможен конфликт с драйвером WinDivert".to_string());
+        }
+    }
+
+    // 2. Check Windows services GoodbyeDPI / zapret
+    for (svc, label) in [
+        ("GoodbyeDPI", "Установлена и запущена служба GoodbyeDPI"),
+        ("zapret", "Запущена системная служба zapret (может мешать переключению стратегий)"),
+    ] {
+        if let Ok(out) = Command::new("sc")
+            .args(["query", svc])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if stdout.contains("RUNNING") {
+                conflicts.push(label.to_string());
+            }
+        }
+    }
+
+    // 3. Check Windows system proxy
+    if let Ok(out) = Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "/v",
+            "ProxyEnable",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if stdout.contains("0x1") {
+            conflicts.push("Включён системный прокси Windows — трафик может идти в обход Zapret".to_string());
+        }
+    }
+
+    conflicts
 }
 
 pub fn test_single_domain(raw_input: &str) -> Result<(String, f64), String> {
@@ -1093,6 +1199,8 @@ pub fn scan_all_strategies(
             passed: 0,
             total: targets.len(),
             avg_ping_ms: None,
+            discord_ok: None,
+            youtube_ok: None,
             error_msg: String::new(),
         };
         let _ = tx.send(ScanEvent::Progress {
@@ -1115,10 +1223,13 @@ pub fn scan_all_strategies(
                         passed: 0,
                         total: targets.len(),
                         avg_ping_ms: None,
+                        discord_ok: None,
+                        youtube_ok: None,
                         error_msg: "winws.exe остановился после запуска".to_string(),
                     }
                 } else {
-                    let (passed, total, avg_ms) = benchmark_current_connection(&targets);
+                    let (passed, total, avg_ms, discord_ok, youtube_ok) =
+                        benchmark_with_groups(&targets);
                     let status = if passed == total && total > 0 {
                         StrategyStatus::Ok
                     } else if passed > 0 {
@@ -1132,6 +1243,8 @@ pub fn scan_all_strategies(
                         passed,
                         total,
                         avg_ping_ms: avg_ms,
+                        discord_ok,
+                        youtube_ok,
                         error_msg: String::new(),
                     }
                 }
@@ -1142,6 +1255,8 @@ pub fn scan_all_strategies(
                 passed: 0,
                 total: targets.len(),
                 avg_ping_ms: None,
+                discord_ok: None,
+                youtube_ok: None,
                 error_msg: err,
             },
         };
@@ -1160,11 +1275,16 @@ pub fn scan_all_strategies(
     }
 
     results.sort_by(|a, b| {
-        b.passed.cmp(&a.passed).then_with(|| {
-            let pa = a.avg_ping_ms.unwrap_or(999_999.0);
-            let pb = b.avg_ping_ms.unwrap_or(999_999.0);
-            pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
-        })
+        let a_both = matches!((a.discord_ok, a.youtube_ok), (Some(true), Some(true)));
+        let b_both = matches!((b.discord_ok, b.youtube_ok), (Some(true), Some(true)));
+        b_both
+            .cmp(&a_both)
+            .then_with(|| b.passed.cmp(&a.passed))
+            .then_with(|| {
+                let pa = a.avg_ping_ms.unwrap_or(999_999.0);
+                let pb = b.avg_ping_ms.unwrap_or(999_999.0);
+                pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
+            })
     });
 
     let _ = tx.send(ScanEvent::Finished { results, cancelled });
