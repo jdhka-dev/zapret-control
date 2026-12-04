@@ -621,18 +621,27 @@ impl ZapretApp {
                 .to_string_lossy()
                 .to_string();
             let cached = self.config.scan_results.get(&name);
-            let (status, passed, total, avg_ping_ms, discord_ok, youtube_ok) = if let Some(c) = cached {
-                let st = match c.status.as_str() {
-                    "ok" => StrategyStatus::Ok,
-                    "partial" => StrategyStatus::Partial,
-                    "failed" => StrategyStatus::Failed,
-                    "error" => StrategyStatus::Error,
-                    _ => StrategyStatus::Pending,
+            let (status, passed, total, avg_ping_ms, discord_ok, youtube_ok, error_msg) =
+                if let Some(c) = cached {
+                    let st = match c.status.as_str() {
+                        "ok" => StrategyStatus::Ok,
+                        "partial" => StrategyStatus::Partial,
+                        "failed" => StrategyStatus::Failed,
+                        "error" => StrategyStatus::Error,
+                        _ => StrategyStatus::Pending,
+                    };
+                    (
+                        st,
+                        c.passed,
+                        c.total,
+                        c.avg_ping_ms,
+                        c.discord_ok,
+                        c.youtube_ok,
+                        c.error_msg.clone(),
+                    )
+                } else {
+                    (StrategyStatus::Pending, 0, 0, None, None, None, String::new())
                 };
-                (st, c.passed, c.total, c.avg_ping_ms, c.discord_ok, c.youtube_ok)
-            } else {
-                (StrategyStatus::Pending, 0, 0, None, None, None)
-            };
             self.strategies.push(StrategyResult {
                 name,
                 status,
@@ -641,7 +650,7 @@ impl ZapretApp {
                 avg_ping_ms,
                 discord_ok,
                 youtube_ok,
-                error_msg: String::new(),
+                error_msg,
             });
         }
         self.rebuild_tray_strategies();
@@ -958,6 +967,7 @@ impl ZapretApp {
                                 avg_ping_ms: r.avg_ping_ms,
                                 discord_ok: r.discord_ok,
                                 youtube_ok: r.youtube_ok,
+                                error_msg: r.error_msg.clone(),
                             },
                         );
                     }
@@ -2634,7 +2644,21 @@ impl ZapretApp {
                                         StrategyStatus::Failed => ("Нет ответа", ACCENT_ROSE),
                                         StrategyStatus::Error => ("Ошибка", ACCENT_ROSE),
                                     };
-                                    let st_lbl = ui
+                                    let hover_reason = if !item.error_msg.is_empty() {
+                                        Some(item.error_msg.clone())
+                                    } else {
+                                        match item.status {
+                                            StrategyStatus::Error => Some(
+                                                "Ошибка запуска winws.exe — проверьте права администратора или запустите скан заново".to_string(),
+                                            ),
+                                            StrategyStatus::Failed => Some(
+                                                "Ни один сервер Discord/YouTube не ответил на этой стратегии".to_string(),
+                                            ),
+                                            _ => None,
+                                        }
+                                    };
+
+                                    let st_resp = ui
                                         .allocate_ui_with_layout(
                                             Vec2::new(88.0, 22.0),
                                             Layout::left_to_right(Align::Center),
@@ -2652,17 +2676,24 @@ impl ZapretApp {
                                                         ACCENT_INDIGO_LT,
                                                     );
                                                 }
-                                                ui.label(
-                                                    RichText::new(st_txt)
-                                                        .size(12.0)
-                                                        .strong()
-                                                        .color(st_col),
+                                                let lbl_resp = ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(st_txt)
+                                                            .size(12.0)
+                                                            .strong()
+                                                            .color(st_col),
+                                                    )
+                                                    .sense(Sense::hover()),
                                                 );
+                                                if let Some(ref reason) = hover_reason {
+                                                    lbl_resp.on_hover_text(reason);
+                                                }
                                             },
                                         )
-                                        .response;
-                                    if !item.error_msg.is_empty() {
-                                        st_lbl.on_hover_text(&item.error_msg);
+                                        .response
+                                        .interact(Sense::hover());
+                                    if let Some(ref reason) = hover_reason {
+                                        st_resp.on_hover_text(reason);
                                     }
 
                                     let avail = if item.total > 0 {

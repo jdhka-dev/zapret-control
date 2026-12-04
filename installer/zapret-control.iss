@@ -1,5 +1,5 @@
 #define MyAppName "Zapret Control"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.1.1"
 #define MyAppPublisher "jdhka-dev"
 #define MyAppURL "https://github.com/jdhka-dev/zapret-control"
 #define MyAppExeName "zapret-control.exe"

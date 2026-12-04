@@ -89,6 +89,7 @@ pub struct CachedScanResult {
     pub avg_ping_ms: Option<f64>,
     pub discord_ok: Option<bool>,
     pub youtube_ok: Option<bool>,
+    pub error_msg: String,
 }
 
 impl Default for CachedScanResult {
@@ -100,6 +101,7 @@ impl Default for CachedScanResult {
             avg_ping_ms: None,
             discord_ok: None,
             youtube_ok: None,
+            error_msg: String::new(),
         }
     }
 }
@@ -1257,14 +1259,54 @@ pub fn scan_all_strategies(
                         error_msg: "winws.exe остановился после запуска".to_string(),
                     }
                 } else {
-                    let (passed, total, avg_ms, discord_ok, youtube_ok) =
-                        benchmark_with_groups(&targets);
+                    let detailed = benchmark_detailed(&targets);
+                    let mut vals = Vec::new();
+                    let mut ds_total = 0usize;
+                    let mut ds_pass = 0usize;
+                    let mut yt_total = 0usize;
+                    let mut yt_pass = 0usize;
+                    let mut failed_names = Vec::new();
+
+                    for (target, (t_name, ms)) in targets.iter().zip(detailed.iter()) {
+                        if target.group == "discord" {
+                            ds_total += 1;
+                            if ms.is_some() {
+                                ds_pass += 1;
+                            }
+                        } else if target.group == "youtube" {
+                            yt_total += 1;
+                            if ms.is_some() {
+                                yt_pass += 1;
+                            }
+                        }
+                        if let Some(v) = ms {
+                            vals.push(*v);
+                        } else {
+                            failed_names.push(t_name.clone());
+                        }
+                    }
+
+                    let passed = vals.len();
+                    let total = targets.len();
+                    let avg_ms = if passed > 0 {
+                        Some(vals.iter().sum::<f64>() / passed as f64)
+                    } else {
+                        None
+                    };
+                    let discord_ok = if ds_total > 0 { Some(ds_pass > 0) } else { None };
+                    let youtube_ok = if yt_total > 0 { Some(yt_pass > 0) } else { None };
+
                     let status = if passed == total && total > 0 {
                         StrategyStatus::Ok
                     } else if passed > 0 {
                         StrategyStatus::Partial
                     } else {
                         StrategyStatus::Failed
+                    };
+                    let error_msg = if failed_names.is_empty() {
+                        String::new()
+                    } else {
+                        format!("Не ответили: {}", failed_names.join(", "))
                     };
                     StrategyResult {
                         name: name.clone(),
@@ -1274,7 +1316,7 @@ pub fn scan_all_strategies(
                         avg_ping_ms: avg_ms,
                         discord_ok,
                         youtube_ok,
-                        error_msg: String::new(),
+                        error_msg,
                     }
                 }
             }
