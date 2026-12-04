@@ -586,6 +586,35 @@ pub fn ensure_all_blocked_sites_enabled(zapret_dir: &Path) -> Result<bool, Strin
     Ok(changed)
 }
 
+const RUST_GAME_DOMAINS: &[&str] = &[
+    "facepunch.com",
+    "rust.facepunch.com",
+    "easy.ac",
+    "easyanticheat.net",
+    "eac-cdn.com",
+    "epicgames.com",
+];
+
+pub fn apply_rust_game_fix(zapret_dir: &Path) -> Result<usize, String> {
+    let (_, tcp_range, udp_range) = get_game_filter(zapret_dir);
+    set_game_filter(zapret_dir, GameFilterMode::All, &tcp_range, &udp_range);
+
+    let mut added_count = 0usize;
+    for domain in RUST_GAME_DOMAINS {
+        if let Ok((_, added)) = add_user_domain(zapret_dir, domain) {
+            if added {
+                added_count += 1;
+            }
+        }
+    }
+
+    if get_ipset_mode(zapret_dir) != IpsetMode::Any {
+        set_ipset_mode(zapret_dir, IpsetMode::Any)?;
+    }
+
+    Ok(added_count)
+}
+
 pub fn list_strategies(zapret_dir: &Path) -> Vec<PathBuf> {
     let mut bats = Vec::new();
     if let Ok(entries) = fs::read_dir(zapret_dir) {

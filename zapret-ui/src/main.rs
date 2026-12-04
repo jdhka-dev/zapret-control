@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use backend::{
-    add_user_domain, benchmark_detailed, benchmark_with_groups, check_app_update_fast,
-    cleanup_old_self_update, detect_conflicts, download_and_apply_app_update_with_progress,
+    add_user_domain, apply_rust_game_fix, benchmark_detailed, benchmark_with_groups,
+    check_app_update_fast, cleanup_old_self_update, detect_conflicts, download_and_apply_app_update_with_progress,
     download_latest_zapret, ensure_all_blocked_sites_enabled, find_zapret_dir, get_game_filter,
     get_ipset_mode, has_winws_binary, is_another_instance_running, is_autostart_enabled,
     is_winws_running, list_strategies, list_user_domains, load_quick_check_targets,
@@ -773,6 +773,28 @@ impl ZapretApp {
             }
         }
         self.refresh_process_state();
+    }
+
+    fn apply_rust_preset(&mut self) {
+        let Some(dir) = self.zapret_dir.clone() else {
+            self.log("❌ Папка zapret не найдена");
+            return;
+        };
+        match apply_rust_game_fix(&dir) {
+            Ok(added) => {
+                self.game_filter = GameFilterMode::All;
+                self.ipset_mode = get_ipset_mode(&dir);
+                self.user_domains = list_user_domains(&dir);
+                self.log(format!(
+                    "🎮 Фикс для Rust применён: Game Filter (TCP+UDP), IPSet Any, добавлено доменов: {added}"
+                ));
+                if self.running {
+                    let s = self.active_strategy.clone();
+                    self.apply_strategy(&s);
+                }
+            }
+            Err(err) => self.log(format!("❌ Ошибка фикса Rust: {err}")),
+        }
     }
 
     fn start_scan(&mut self) {
@@ -2181,12 +2203,49 @@ impl ZapretApp {
 
         // Segmented Quick Filters Card
         Self::card_frame().show(ui, |ui| {
-            ui.label(
-                RichText::new("Режимы сетевой фильтрации")
-                    .size(15.5)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
+            let mut run_rust_fix = false;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Режимы сетевой фильтрации")
+                        .size(15.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let rust_ready = self.game_filter == GameFilterMode::All
+                        && self.ipset_mode == IpsetMode::Any;
+                    let btn = egui::Button::new(
+                        RichText::new(if rust_ready {
+                            "🎮 Фикс для Rust (активен)"
+                        } else {
+                            "🎮 Включить фикс для Rust"
+                        })
+                        .size(12.0)
+                        .strong()
+                        .color(if rust_ready { ACCENT_EMERALD_LT } else { Color32::WHITE }),
+                    )
+                    .fill(if rust_ready {
+                        Color32::from_rgba_unmultiplied(16, 185, 129, 24)
+                    } else {
+                        ACCENT_INDIGO
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if rust_ready { ACCENT_EMERALD } else { ACCENT_INDIGO },
+                    ))
+                    .rounding(Rounding::same(8.0));
+                    if ui
+                        .add(btn)
+                        .on_hover_text("Включает Game Filter (TCP+UDP 1024-65535), IPSet Any и домены Facepunch/EasyAntiCheat")
+                        .clicked()
+                    {
+                        run_rust_fix = true;
+                    }
+                });
+            });
+            if run_rust_fix {
+                self.apply_rust_preset();
+            }
             ui.add_space(10.0);
 
             // Game Filter gliding segmented control
@@ -2996,30 +3055,35 @@ impl ZapretApp {
                         }
                     }
 
-                    if self.ipset_mode != IpsetMode::Any {
-                        ui.add_space(6.0);
-                        if ui
-                            .button("Включить обход всех заблокированных сайтов (IPSet Any)")
-                            .clicked()
-                        {
-                            if let Some(dir) = self.zapret_dir.clone() {
-                                match ensure_all_blocked_sites_enabled(&dir) {
-                                    Ok(_) => {
-                                        self.ipset_mode = get_ipset_mode(&dir);
-                                        self.user_domains = list_user_domains(&dir);
-                                        self.config.unlock_all_sites_applied = true;
-                                        self.config.save();
-                                        self.log("🌐 Включён обход всех заблокированных сайтов (IPSet Any)".to_string());
-                                        if self.running {
-                                            let s = self.active_strategy.clone();
-                                            self.apply_strategy(&s);
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("🎮 Применить фикс для Rust (Game Filter + EAC/Facepunch)").clicked() {
+                            self.apply_rust_preset();
+                        }
+                        if self.ipset_mode != IpsetMode::Any {
+                            if ui
+                                .button("Включить обход всех заблокированных сайтов (IPSet Any)")
+                                .clicked()
+                            {
+                                if let Some(dir) = self.zapret_dir.clone() {
+                                    match ensure_all_blocked_sites_enabled(&dir) {
+                                        Ok(_) => {
+                                            self.ipset_mode = get_ipset_mode(&dir);
+                                            self.user_domains = list_user_domains(&dir);
+                                            self.config.unlock_all_sites_applied = true;
+                                            self.config.save();
+                                            self.log("🌐 Включён обход всех заблокированных сайтов (IPSet Any)".to_string());
+                                            if self.running {
+                                                let s = self.active_strategy.clone();
+                                                self.apply_strategy(&s);
+                                            }
                                         }
+                                        Err(err) => self.log(format!("❌ {err}")),
                                     }
-                                    Err(err) => self.log(format!("❌ {err}")),
                                 }
                             }
                         }
-                    }
+                    });
 
                     ui.add_space(8.0);
                     let mut to_remove: Option<String> = None;
