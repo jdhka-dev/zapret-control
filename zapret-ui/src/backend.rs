@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use sysinfo::{ProcessesToUpdate, System};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DISPLAY_VERSION: &str = "1.0.6";
+pub const DISPLAY_VERSION: &str = "1.0.7";
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 const CONFIG_FILENAME: &str = "zapret_gui_config.json";
 const TASK_NAME: &str = "ZapretControlRust";
@@ -785,6 +785,18 @@ pub fn is_winws_running() -> bool {
     sys.processes().values().any(|p| {
         let name = p.name().to_string_lossy().to_lowercase();
         name == "winws.exe" || name == "winws2.exe"
+    })
+}
+
+pub fn is_another_instance_running() -> bool {
+    let self_pid = std::process::id();
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    sys.processes().iter().any(|(pid, p)| {
+        pid.as_u32() != self_pid
+            && p.name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("zapret-control.exe")
     })
 }
 

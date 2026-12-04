@@ -12,7 +12,8 @@ use backend::{
     add_user_domain, benchmark_detailed, check_app_update_fast, cleanup_old_self_update,
     download_and_apply_app_update_with_progress, download_latest_zapret,
     ensure_all_blocked_sites_enabled, find_zapret_dir, get_game_filter, get_ipset_mode,
-    has_winws_binary, is_autostart_enabled, is_winws_running, list_strategies, list_user_domains,
+    has_winws_binary, is_another_instance_running, is_autostart_enabled, is_winws_running,
+    list_strategies, list_user_domains,
     load_quick_check_targets, remove_user_domain, scan_all_strategies, set_autostart,
     set_game_filter, set_ipset_mode, start_zapret, stop_zapret, update_ipset_list, AppConfig,
     AppUpdateEvent, AppUpdateInfo, CachedScanResult, GameFilterMode, IpsetMode, ScanEvent,
@@ -1023,6 +1024,7 @@ impl ZapretApp {
 
         if let Some(deadline) = self.pending_restart_exit_at {
             if Instant::now() >= deadline {
+                self.tray_icon = None;
                 std::process::exit(0);
             }
             ctx.request_repaint();
@@ -1062,6 +1064,7 @@ impl ZapretApp {
                         self.app_update_error = None;
                         self.update_status_text = "Перезапуск...".to_string();
                         self.log("✅ Обновление установлено, перезапуск...");
+                        self.tray_icon = None;
                         self.allow_exit = true;
                         self.pending_restart_exit_at =
                             Some(Instant::now() + Duration::from_millis(250));
@@ -1115,6 +1118,7 @@ impl ZapretApp {
             } else if ev.id == self.tray_exit_id {
                 self.scan_cancel.store(true, Ordering::Relaxed);
                 self.allow_exit = true;
+                self.tray_icon = None;
                 let _ = stop_zapret();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -2866,6 +2870,7 @@ impl eframe::App for ZapretApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {
                 self.scan_cancel.store(true, Ordering::Relaxed);
+                self.tray_icon = None;
                 let _ = stop_zapret();
             }
         }
@@ -2936,6 +2941,12 @@ impl eframe::App for ZapretApp {
     }
 }
 
+impl Drop for ZapretApp {
+    fn drop(&mut self) {
+        self.tray_icon = None;
+    }
+}
+
 fn load_window_icon() -> Option<egui::IconData> {
     let bytes = include_bytes!("../assets/zapret.png");
     let img = image::load_from_memory(bytes).ok()?.into_rgba8();
@@ -2948,6 +2959,12 @@ fn load_window_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    if is_another_instance_running() {
+        std::thread::sleep(Duration::from_millis(850));
+        if is_another_instance_running() {
+            return Ok(());
+        }
+    }
     let start_minimized = std::env::args().any(|a| a == "--minimized");
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([980.0, 690.0])

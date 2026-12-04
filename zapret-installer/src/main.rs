@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, Id, Pos2, RichText, Rounding, Stroke, Vec2};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-const APP_VERSION: &str = "1.0.6";
+const APP_VERSION: &str = "1.0.7";
 const UNINSTALL_REG_KEY: &str =
     r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\ZapretControl";
 const UNINSTALL_REG_KEY_WOW: &str =
@@ -55,6 +55,15 @@ fn default_install_dir() -> PathBuf {
 }
 
 fn stop_running_processes() {
+    // Gracefully ask zapret-control.exe to close first so it removes its tray icon cleanly
+    let _ = Command::new("taskkill")
+        .args(["/IM", "zapret-control.exe"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    std::thread::sleep(Duration::from_millis(450));
+
     for proc_name in ["zapret-control.exe", "winws.exe", "winws2.exe"] {
         let _ = Command::new("taskkill")
             .args(["/F", "/T", "/IM", proc_name])
