@@ -15,7 +15,8 @@ use backend::{
     has_winws_binary, is_another_instance_running, is_autostart_enabled, is_winws_running,
     list_strategies, list_user_domains,
     load_quick_check_targets, remove_user_domain, scan_all_strategies, set_autostart,
-    set_game_filter, set_ipset_mode, start_zapret, stop_zapret, update_ipset_list, AppConfig,
+    set_game_filter, set_ipset_mode, start_zapret, stop_zapret, test_single_domain,
+    update_ipset_list, AppConfig,
     AppUpdateEvent, AppUpdateInfo, CachedScanResult, GameFilterMode, IpsetMode, ScanEvent,
     StrategyResult, StrategyStatus, UpdateCheckOutcome, DISPLAY_VERSION,
 };
@@ -370,6 +371,9 @@ struct ZapretApp {
     autostart: bool,
     custom_domain_input: String,
     user_domains: Vec<String>,
+    is_testing_domain: bool,
+    domain_test_rx: Option<Receiver<Result<(String, f64), String>>>,
+    domain_test_status: Option<(bool, String)>,
 
     // Logs
     logs: Vec<String>,
@@ -490,6 +494,9 @@ impl ZapretApp {
                 .as_deref()
                 .map(list_user_domains)
                 .unwrap_or_default(),
+            is_testing_domain: false,
+            domain_test_rx: None,
+            domain_test_status: None,
             logs: Vec::new(),
             copied_log_until: None,
             tray_icon,
@@ -932,6 +939,33 @@ impl ZapretApp {
                     self.is_pinging = false;
                     self.ping_rx = None;
                     self.log("❌ Ошибка потока проверки серверов");
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(ref rx) = self.domain_test_rx {
+            match rx.try_recv() {
+                Ok(Ok((domain, ms))) => {
+                    self.is_testing_domain = false;
+                    self.domain_test_rx = None;
+                    let msg = format!("✓ {domain} доступен ({ms:.0} ms)");
+                    self.domain_test_status = Some((true, msg.clone()));
+                    self.log(msg);
+                    ctx.request_repaint();
+                }
+                Ok(Err(err)) => {
+                    self.is_testing_domain = false;
+                    self.domain_test_rx = None;
+                    let msg = format!("✗ {err}");
+                    self.domain_test_status = Some((false, msg.clone()));
+                    self.log(msg);
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.is_testing_domain = false;
+                    self.domain_test_rx = None;
                     ctx.request_repaint();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -2695,7 +2729,40 @@ impl ZapretApp {
                         if ui.add(add_btn).clicked() {
                             submit_domain = true;
                         }
+                        let test_btn = egui::Button::new(RichText::new(if self.is_testing_domain {
+                            "Проверка..."
+                        } else {
+                            "Проверить"
+                        }))
+                        .fill(BG_CARD_ALT)
+                        .rounding(Rounding::same(8.0))
+                        .min_size(Vec2::new(96.0, 32.0));
+                        if ui
+                            .add_enabled(
+                                !self.is_testing_domain && !self.custom_domain_input.trim().is_empty(),
+                                test_btn,
+                            )
+                            .clicked()
+                        {
+                            let raw = self.custom_domain_input.clone();
+                            let (tx, rx) = channel();
+                            self.is_testing_domain = true;
+                            self.domain_test_rx = Some(rx);
+                            self.domain_test_status = None;
+                            std::thread::spawn(move || {
+                                let _ = tx.send(test_single_domain(&raw));
+                            });
+                        }
                     });
+
+                    if let Some((ok, ref msg)) = self.domain_test_status {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(msg).size(12.0).color(if ok {
+                            ACCENT_EMERALD
+                        } else {
+                            ACCENT_ROSE
+                        }));
+                    }
 
                     if submit_domain {
                         if let Some(dir) = self.zapret_dir.clone() {

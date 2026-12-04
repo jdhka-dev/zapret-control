@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use sysinfo::{ProcessesToUpdate, System};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DISPLAY_VERSION: &str = "1.0.7";
+pub const DISPLAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 const CONFIG_FILENAME: &str = "zapret_gui_config.json";
 const TASK_NAME: &str = "ZapretControlRust";
@@ -779,8 +779,13 @@ pub fn parse_bat_args(zapret_dir: &Path, bat_path: &Path) -> Result<(PathBuf, Ve
     Ok((exe_path, args))
 }
 
+static PROCESS_SYS: OnceLock<Mutex<System>> = OnceLock::new();
+
 pub fn is_winws_running() -> bool {
-    let mut sys = System::new();
+    let lock = PROCESS_SYS.get_or_init(|| Mutex::new(System::new()));
+    let Ok(mut sys) = lock.lock() else {
+        return false;
+    };
     sys.refresh_processes(ProcessesToUpdate::All, true);
     sys.processes().values().any(|p| {
         let name = p.name().to_string_lossy().to_lowercase();
@@ -980,6 +985,7 @@ pub fn benchmark_detailed(targets: &[ScanTarget]) -> Vec<(String, Option<f64>)> 
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(4000))
         .connect_timeout(Duration::from_millis(3000))
+        .no_proxy()
         .http1_only()
         .tcp_nodelay(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -1032,6 +1038,31 @@ pub fn benchmark_current_connection(targets: &[ScanTarget]) -> (usize, usize, Op
         None
     };
     (passed, total, avg)
+}
+
+pub fn test_single_domain(raw_input: &str) -> Result<(String, f64), String> {
+    let domain = normalize_domain_input(raw_input)
+        .ok_or_else(|| "Введите корректный домен (например ultimaker.com)".to_string())?;
+    let url = format!("https://{domain}");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(4500))
+        .connect_timeout(Duration::from_millis(3000))
+        .no_proxy()
+        .http1_only()
+        .tcp_nodelay(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("Mozilla/5.0")
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let start = Instant::now();
+    match client.get(&url).send() {
+        Ok(resp) if resp.status().as_u16() < 500 => {
+            Ok((domain, start.elapsed().as_secs_f64() * 1000.0))
+        }
+        Ok(resp) => Err(format!("{domain}: HTTP {}", resp.status().as_u16())),
+        Err(e) => Err(format!("{domain}: нет ответа ({e})")),
+    }
 }
 
 pub fn scan_all_strategies(
@@ -1592,6 +1623,9 @@ pub fn download_and_apply_app_update_with_progress(
     if exe_bytes.len() < 512 * 1024 || &exe_bytes[..2] != b"MZ" {
         return Err("Скачанный файл не является корректным Windows EXE".to_string());
     }
+
+    // Stop active winws.exe / winws2.exe before replacing and restarting app
+    let _ = stop_zapret();
 
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Не удалось определить путь exe: {e}"))?;
