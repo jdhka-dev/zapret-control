@@ -12,7 +12,8 @@ use backend::{
     add_user_domain, apply_rust_game_fix, benchmark_detailed, benchmark_with_groups,
     check_app_update_fast, cleanup_old_self_update, detect_conflicts, download_and_apply_app_update_with_progress,
     download_latest_zapret, ensure_all_blocked_sites_enabled, find_zapret_dir, get_game_filter,
-    get_ipset_mode, has_winws_binary, is_another_instance_running, is_autostart_enabled,
+    get_ipset_mode, has_winws2_binary, has_winws_binary, is_another_instance_running,
+    is_autostart_enabled,
     is_winws_running, list_strategies, list_user_domains, load_quick_check_targets,
     load_scan_targets, remove_user_domain, scan_all_strategies, set_autostart, set_game_filter,
     set_ipset_mode, start_zapret, stop_zapret, test_single_domain, update_ipset_list, AppConfig,
@@ -539,7 +540,10 @@ impl ZapretApp {
                 }
             }
             app.reload_strategies();
-            if app.config.auto_start_zapret && !app.running {
+            if !has_winws2_binary(dir) {
+                app.log("⚡ Обнаружен Zapret 1 — автоматически обновляю движок до Zapret 2 (winws2.exe)...");
+                app.start_download_zapret();
+            } else if app.config.auto_start_zapret && !app.running {
                 let strat = app.active_strategy.clone();
                 app.log(format!("Автозапуск Запрета ({strat})..."));
                 app.apply_strategy(&strat);
@@ -1081,11 +1085,16 @@ impl ZapretApp {
                     self.config.zapret_dir = dir.display().to_string();
                     self.config.save();
                     self.zapret_dir = Some(dir.clone());
+                    let _ = ensure_all_blocked_sites_enabled(&dir);
+                    self.config.unlock_all_sites_applied = true;
+                    self.config.save();
                     self.refresh_dir_settings();
-                    self.log(format!("✅ zapret скачан и распакован: {}", dir.display()));
-                    if self.config.auto_start_zapret && !self.running {
-                        let strat = self.active_strategy.clone();
-                        self.apply_strategy(&strat);
+                    self.log(format!("✅ Zapret 2 скачан и распакован: {}", dir.display()));
+                    if self.config.auto_start_zapret || !self.running {
+                        if self.config.auto_start_zapret {
+                            let strat = self.active_strategy.clone();
+                            self.apply_strategy(&strat);
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -2827,9 +2836,9 @@ impl ZapretApp {
                         }
 
                         let dl_btn = egui::Button::new(if self.is_downloading {
-                            "Скачивание zapret..."
+                            "Скачивание Zapret 2..."
                         } else {
-                            "Скачать / Обновить zapret с GitHub"
+                            "Скачать / Обновить Zapret 2 с GitHub"
                         });
                         if ui
                             .add_enabled(!self.is_downloading && !self.is_scanning, dl_btn)

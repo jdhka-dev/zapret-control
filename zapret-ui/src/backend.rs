@@ -263,6 +263,10 @@ pub fn has_winws_binary(dir: &Path) -> bool {
     bin.join("winws.exe").is_file() || bin.join("winws2.exe").is_file()
 }
 
+pub fn has_winws2_binary(dir: &Path) -> bool {
+    dir.join("bin").join("winws2.exe").is_file()
+}
+
 pub fn find_zapret_dir(custom: Option<&str>) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(c) = custom {
@@ -302,6 +306,19 @@ pub fn find_zapret_dir(custom: Option<&str>) -> Option<PathBuf> {
         }
     }
 
+    // Pass 1: strictly prefer Zapret 2 (winws2.exe) over Zapret 1
+    for p in &expanded {
+        if has_winws2_binary(p) {
+            let clean = p
+                .to_string_lossy()
+                .strip_prefix(r"\\?\")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| p.clone());
+            return Some(clean);
+        }
+    }
+
+    // Pass 2: fallback to Zapret 1 (winws.exe) if Zapret 2 is not yet installed
     for p in expanded {
         if has_winws_binary(&p) {
             // Avoid fs::canonicalize on Windows because \\?\ UNC prefix breaks Cygwin/winws.exe
@@ -1543,6 +1560,31 @@ pub fn download_latest_zapret() -> Result<PathBuf, String> {
         .extract(&extract_dir)
         .map_err(|e| format!("Ошибка распаковки ZIP: {e}"))?;
 
+    // Migrate user lists from older Zapret 1 directories and remove them if Zapret 2 is installed
+    if has_winws2_binary(&extract_dir) {
+        if let Ok(entries) = fs::read_dir(&target_root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p != extract_dir && !has_winws2_binary(&p) && has_winws_binary(&p) {
+                    for list_name in [
+                        "list-general-user.txt",
+                        "list-exclude-user.txt",
+                        "ipset-exclude-user.txt",
+                    ] {
+                        let old_list = p.join("lists").join(list_name);
+                        let new_list = extract_dir.join("lists").join(list_name);
+                        if old_list.is_file() && !new_list.is_file() {
+                            let _ = fs::create_dir_all(extract_dir.join("lists"));
+                            let _ = fs::copy(&old_list, &new_list);
+                        }
+                    }
+                    let _ = fs::remove_dir_all(&p);
+                }
+            }
+        }
+        return Ok(extract_dir);
+    }
+
     if has_winws_binary(&extract_dir) {
         return Ok(extract_dir);
     }
@@ -2002,6 +2044,20 @@ start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterT
         assert!(remove_user_domain(&tmp, "ultimaker.com").unwrap());
         assert!(list_user_domains(&tmp).is_empty());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_has_winws2_binary_distinguishes_zapret1_and_2() {
+        let tmp = std::env::temp_dir().join("zapret_control_unit_test_w2_detect");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("bin")).unwrap();
+        fs::write(tmp.join("bin").join("winws.exe"), b"").unwrap();
+        assert!(has_winws_binary(&tmp));
+        assert!(!has_winws2_binary(&tmp));
+
+        fs::write(tmp.join("bin").join("winws2.exe"), b"").unwrap();
+        assert!(has_winws2_binary(&tmp));
         let _ = fs::remove_dir_all(&tmp);
     }
 }
