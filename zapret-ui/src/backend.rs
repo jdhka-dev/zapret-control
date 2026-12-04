@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use sysinfo::{ProcessesToUpdate, System};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DISPLAY_VERSION: &str = "1.0.5";
+pub const DISPLAY_VERSION: &str = "1.0.6";
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 const CONFIG_FILENAME: &str = "zapret_gui_config.json";
 const TASK_NAME: &str = "ZapretControlRust";
@@ -95,6 +95,7 @@ pub struct AppConfig {
     pub last_strategy: String,
     pub minimize_to_tray: bool,
     pub auto_start_zapret: bool,
+    pub unlock_all_sites_applied: bool,
     pub scan_results: HashMap<String, CachedScanResult>,
 }
 
@@ -105,6 +106,7 @@ impl Default for AppConfig {
             last_strategy: "general.bat".to_string(),
             minimize_to_tray: true,
             auto_start_zapret: false,
+            unlock_all_sites_applied: false,
             scan_results: HashMap::new(),
         }
     }
@@ -407,6 +409,161 @@ pub fn update_ipset_list(zapret_dir: &Path) -> Result<String, String> {
         .map_err(|e| format!("Ошибка загрузки IPSet: {e}"))?;
     fs::write(list_file, body).map_err(|e| e.to_string())?;
     Ok("Список ipset-all.txt успешно обновлён".to_string())
+}
+
+const DEFAULT_EXTRA_BLOCKED_DOMAINS: &[&str] = &[
+    "ultimaker.com",
+    "ultimaker.io",
+    "chatgpt.com",
+    "openai.com",
+    "claude.ai",
+    "anthropic.com",
+    "gemini.google.com",
+    "canva.com",
+    "figma.com",
+    "notion.so",
+    "spotify.com",
+    "twitch.tv",
+    "x.com",
+    "twitter.com",
+    "instagram.com",
+    "facebook.com",
+    "medium.com",
+    "patreon.com",
+    "rutracker.org",
+    "nnmclub.to",
+    "4pda.to",
+    "mega.nz",
+    "soundcloud.com",
+    "linkedin.com",
+    "flibusta.is",
+    "itch.io",
+    "nexusmods.com",
+];
+
+pub fn normalize_domain_input(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() || s.starts_with('#') {
+        return None;
+    }
+    if let Some((_, rest)) = s.split_once("://") {
+        s = rest;
+    }
+    if let Some((host, _)) = s.split_once(['/', '?', '#']) {
+        s = host;
+    }
+    if let Some((_, host)) = s.rsplit_once('@') {
+        s = host;
+    }
+    if let Some((host, _port)) = s.split_once(':') {
+        s = host;
+    }
+    let clean = s
+        .trim_matches('.')
+        .trim_start_matches("www.")
+        .to_ascii_lowercase();
+    if clean.len() < 3
+        || !clean.contains('.')
+        || clean.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+    {
+        return None;
+    }
+    Some(clean)
+}
+
+fn user_hostlist_path(zapret_dir: &Path) -> PathBuf {
+    zapret_dir.join("lists").join("list-general-user.txt")
+}
+
+pub fn list_user_domains(zapret_dir: &Path) -> Vec<String> {
+    let path = user_hostlist_path(zapret_dir);
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.eq_ignore_ascii_case("domain.example.abc") {
+            continue;
+        }
+        let d = trimmed.to_ascii_lowercase();
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+pub fn add_user_domain(zapret_dir: &Path, input: &str) -> Result<(String, bool), String> {
+    let domain = normalize_domain_input(input)
+        .ok_or_else(|| "Введите корректный домен или ссылку (например https://ultimaker.com/...)".to_string())?;
+    let lists_dir = zapret_dir.join("lists");
+    fs::create_dir_all(&lists_dir).map_err(|e| e.to_string())?;
+    let path = user_hostlist_path(zapret_dir);
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
+
+    if lines
+        .iter()
+        .any(|l| l.trim().eq_ignore_ascii_case(&domain))
+    {
+        return Ok((domain, false));
+    }
+
+    if lines.is_empty() {
+        lines.push("# Never leave this file empty".to_string());
+    }
+    lines.push(domain.clone());
+    let mut content = lines.join("\n");
+    content.push('\n');
+    fs::write(&path, content).map_err(|e| format!("Не удалось записать list-general-user.txt: {e}"))?;
+    Ok((domain, true))
+}
+
+pub fn remove_user_domain(zapret_dir: &Path, domain: &str) -> Result<bool, String> {
+    let path = user_hostlist_path(zapret_dir);
+    let Ok(existing) = fs::read_to_string(&path) else {
+        return Ok(false);
+    };
+    let target = domain.trim().to_ascii_lowercase();
+    let mut removed = false;
+    let mut kept: Vec<String> = Vec::new();
+    for line in existing.lines() {
+        if line.trim().to_ascii_lowercase() == target {
+            removed = true;
+        } else {
+            kept.push(line.to_string());
+        }
+    }
+    if !removed {
+        return Ok(false);
+    }
+    let has_entry = kept
+        .iter()
+        .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'));
+    if !has_entry {
+        kept.push("domain.example.abc".to_string());
+    }
+    let mut content = kept.join("\n");
+    content.push('\n');
+    fs::write(&path, content).map_err(|e| format!("Не удалось обновить list-general-user.txt: {e}"))?;
+    Ok(true)
+}
+
+pub fn ensure_all_blocked_sites_enabled(zapret_dir: &Path) -> Result<bool, String> {
+    let mut changed = false;
+    for domain in DEFAULT_EXTRA_BLOCKED_DOMAINS {
+        if let Ok((_, added)) = add_user_domain(zapret_dir, domain) {
+            if added {
+                changed = true;
+            }
+        }
+    }
+    if get_ipset_mode(zapret_dir) != IpsetMode::Any {
+        set_ipset_mode(zapret_dir, IpsetMode::Any)?;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 pub fn list_strategies(zapret_dir: &Path) -> Vec<PathBuf> {
@@ -1562,5 +1719,35 @@ start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterT
             parse_tag_from_release_location("https://github.com/jdhka-dev/zapret-control/releases/tag/v1.0.4.5/"),
             Some("v1.0.4.5".to_string())
         );
+    }
+
+    #[test]
+    fn test_normalize_and_user_domains() {
+        assert_eq!(
+            normalize_domain_input("https://ultimaker.com/software/ultimaker-cura/"),
+            Some("ultimaker.com".to_string())
+        );
+        assert_eq!(
+            normalize_domain_input("http://www.Example.COM:8443/path?a=1"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(normalize_domain_input("   "), None);
+
+        let tmp = std::env::temp_dir().join("zapret_control_unit_test_domains");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("lists")).unwrap();
+
+        let (d, added) = add_user_domain(&tmp, "https://ultimaker.com/software/ultimaker-cura/").unwrap();
+        assert_eq!(d, "ultimaker.com");
+        assert!(added);
+
+        let (_, added_dup) = add_user_domain(&tmp, "ultimaker.com").unwrap();
+        assert!(!added_dup);
+        assert_eq!(list_user_domains(&tmp), vec!["ultimaker.com".to_string()]);
+
+        assert!(remove_user_domain(&tmp, "ultimaker.com").unwrap());
+        assert!(list_user_domains(&tmp).is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

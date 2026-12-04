@@ -9,10 +9,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use backend::{
-    benchmark_detailed, check_app_update_fast, cleanup_old_self_update,
-    download_and_apply_app_update_with_progress, download_latest_zapret, find_zapret_dir,
-    get_game_filter, get_ipset_mode, has_winws_binary, is_autostart_enabled, is_winws_running,
-    list_strategies, load_quick_check_targets, scan_all_strategies, set_autostart,
+    add_user_domain, benchmark_detailed, check_app_update_fast, cleanup_old_self_update,
+    download_and_apply_app_update_with_progress, download_latest_zapret,
+    ensure_all_blocked_sites_enabled, find_zapret_dir, get_game_filter, get_ipset_mode,
+    has_winws_binary, is_autostart_enabled, is_winws_running, list_strategies, list_user_domains,
+    load_quick_check_targets, remove_user_domain, scan_all_strategies, set_autostart,
     set_game_filter, set_ipset_mode, start_zapret, stop_zapret, update_ipset_list, AppConfig,
     AppUpdateEvent, AppUpdateInfo, CachedScanResult, GameFilterMode, IpsetMode, ScanEvent,
     StrategyResult, StrategyStatus, UpdateCheckOutcome, DISPLAY_VERSION,
@@ -366,6 +367,8 @@ struct ZapretApp {
     gf_udp: String,
     ipset_mode: IpsetMode,
     autostart: bool,
+    custom_domain_input: String,
+    user_domains: Vec<String>,
 
     // Logs
     logs: Vec<String>,
@@ -440,7 +443,7 @@ impl ZapretApp {
 
         let mut app = Self {
             config,
-            zapret_dir,
+            zapret_dir: zapret_dir.clone(),
             tab: Tab::Dashboard,
             running,
             active_strategy: active_strategy.clone(),
@@ -481,6 +484,11 @@ impl ZapretApp {
             gf_udp,
             ipset_mode,
             autostart,
+            custom_domain_input: String::new(),
+            user_domains: zapret_dir
+                .as_deref()
+                .map(list_user_domains)
+                .unwrap_or_default(),
             logs: Vec::new(),
             copied_log_until: None,
             tray_icon,
@@ -492,8 +500,19 @@ impl ZapretApp {
             allow_exit: false,
         };
 
-        if let Some(ref dir) = app.zapret_dir {
+        if let Some(ref dir) = app.zapret_dir.clone() {
             app.log(format!("Найдена папка zapret: {}", dir.display()));
+            if !app.config.unlock_all_sites_applied {
+                if let Ok(changed) = ensure_all_blocked_sites_enabled(dir) {
+                    app.config.unlock_all_sites_applied = true;
+                    app.config.save();
+                    app.ipset_mode = get_ipset_mode(dir);
+                    app.user_domains = list_user_domains(dir);
+                    if changed {
+                        app.log("🌐 Включён обход всех заблокированных сайтов (IPSet Any + доп. список)".to_string());
+                    }
+                }
+            }
             app.reload_strategies();
             if app.config.auto_start_zapret && !app.running {
                 let strat = app.active_strategy.clone();
@@ -615,6 +634,17 @@ impl ZapretApp {
     }
 
     fn refresh_dir_settings(&mut self) {
+        if let Some(dir) = self.zapret_dir.clone() {
+            if !self.config.unlock_all_sites_applied {
+                if let Ok(changed) = ensure_all_blocked_sites_enabled(&dir) {
+                    self.config.unlock_all_sites_applied = true;
+                    self.config.save();
+                    if changed {
+                        self.log("🌐 Включён обход всех заблокированных сайтов (IPSet Any + доп. список)".to_string());
+                    }
+                }
+            }
+        }
         self.reload_strategies();
         let (gf, tcp, udp) = self
             .zapret_dir
@@ -629,6 +659,11 @@ impl ZapretApp {
             .as_deref()
             .map(get_ipset_mode)
             .unwrap_or(IpsetMode::Loaded);
+        self.user_domains = self
+            .zapret_dir
+            .as_deref()
+            .map(list_user_domains)
+            .unwrap_or_default();
     }
 
     fn toggle_zapret(&mut self) {
@@ -2598,6 +2633,159 @@ impl ZapretApp {
                         .changed()
                     {
                         self.config.save();
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                Self::card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Заблокированные сайты и свой список")
+                                .size(15.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (lbl, col, bg) = if self.ipset_mode == IpsetMode::Any {
+                                (
+                                    "Все сайты открыты (IPSet Any)",
+                                    ACCENT_EMERALD_LT,
+                                    Color32::from_rgba_unmultiplied(16, 185, 129, 22),
+                                )
+                            } else {
+                                (
+                                    "Только по списку",
+                                    ACCENT_AMBER,
+                                    Color32::from_rgba_unmultiplied(245, 158, 11, 22),
+                                )
+                            };
+                            badge_pill(ui, lbl, col, bg, BORDER_SUBTLE);
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Вставьте любую ссылку или домен — Zapret сам выделит адрес и добавит его в list-general-user.txt. В режиме IPSet Any открываются даже сайты вне списка (кроме RU-исключений).")
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(8.0);
+
+                    let mut submit_domain = false;
+                    ui.horizontal(|ui| {
+                        let input_w = (ui.available_width() - 140.0).max(180.0);
+                        let resp = ui.add_sized(
+                            Vec2::new(input_w, 32.0),
+                            egui::TextEdit::singleline(&mut self.custom_domain_input)
+                                .hint_text("https://ultimaker.com/software/ultimaker-cura/ или site.com"),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit_domain = true;
+                        }
+                        let add_btn = egui::Button::new(
+                            RichText::new("Добавить сайт").strong().color(Color32::WHITE),
+                        )
+                        .fill(ACCENT_INDIGO)
+                        .rounding(Rounding::same(8.0))
+                        .min_size(Vec2::new(130.0, 32.0));
+                        if ui.add(add_btn).clicked() {
+                            submit_domain = true;
+                        }
+                    });
+
+                    if submit_domain {
+                        if let Some(dir) = self.zapret_dir.clone() {
+                            let raw = self.custom_domain_input.clone();
+                            match add_user_domain(&dir, &raw) {
+                                Ok((domain, added)) => {
+                                    self.custom_domain_input.clear();
+                                    self.user_domains = list_user_domains(&dir);
+                                    if added {
+                                        self.log(format!("🌐 Сайт {domain} добавлен в list-general-user.txt"));
+                                        if self.running {
+                                            let s = self.active_strategy.clone();
+                                            self.apply_strategy(&s);
+                                        }
+                                    } else {
+                                        self.log(format!("ℹ Сайт {domain} уже есть в списке"));
+                                    }
+                                }
+                                Err(err) => self.log(format!("❌ {err}")),
+                            }
+                        }
+                    }
+
+                    if self.ipset_mode != IpsetMode::Any {
+                        ui.add_space(6.0);
+                        if ui
+                            .button("Включить обход всех заблокированных сайтов (IPSet Any)")
+                            .clicked()
+                        {
+                            if let Some(dir) = self.zapret_dir.clone() {
+                                match ensure_all_blocked_sites_enabled(&dir) {
+                                    Ok(_) => {
+                                        self.ipset_mode = get_ipset_mode(&dir);
+                                        self.user_domains = list_user_domains(&dir);
+                                        self.config.unlock_all_sites_applied = true;
+                                        self.config.save();
+                                        self.log("🌐 Включён обход всех заблокированных сайтов (IPSet Any)".to_string());
+                                        if self.running {
+                                            let s = self.active_strategy.clone();
+                                            self.apply_strategy(&s);
+                                        }
+                                    }
+                                    Err(err) => self.log(format!("❌ {err}")),
+                                }
+                            }
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    let mut to_remove: Option<String> = None;
+                    egui::ScrollArea::vertical()
+                        .id_salt("user_domains_scroll")
+                        .max_height(135.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            for d in &self.user_domains {
+                                Frame::none()
+                                    .fill(BG_TRACK)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .rounding(Rounding::same(8.0))
+                                    .inner_margin(Margin::symmetric(10.0, 5.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(d)
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if ui.small_button("Удалить").clicked() {
+                                                    to_remove = Some(d.clone());
+                                                }
+                                            });
+                                        });
+                                    });
+                            }
+                        });
+                    if let Some(dom) = to_remove {
+                        if let Some(dir) = self.zapret_dir.clone() {
+                            match remove_user_domain(&dir, &dom) {
+                                Ok(true) => {
+                                    self.user_domains = list_user_domains(&dir);
+                                    self.log(format!("🗑 Сайт {dom} удалён из списка"));
+                                    if self.running {
+                                        let s = self.active_strategy.clone();
+                                        self.apply_strategy(&s);
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(err) => self.log(format!("❌ {err}")),
+                            }
+                        }
                     }
                 });
             });

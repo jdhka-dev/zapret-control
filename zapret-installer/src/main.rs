@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, Id, Pos2, RichText, Rounding, Stroke, Vec2};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-const APP_VERSION: &str = "1.0.5";
+const APP_VERSION: &str = "1.0.6";
 const UNINSTALL_REG_KEY: &str =
     r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\ZapretControl";
 const UNINSTALL_REG_KEY_WOW: &str =
