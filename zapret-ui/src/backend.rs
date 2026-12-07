@@ -961,6 +961,16 @@ pub fn start_zapret(zapret_dir: &Path, strategy_name: &str) -> Result<(Child, St
         return Err(format!("Файл не найден: {}", exe_path.display()));
     }
 
+    // Strategies like general (ALT3).bat use --dpi-desync-fooling=ts which requires Windows TCP timestamps
+    if args.iter().any(|a| a.contains("fooling=ts") || a.contains(":ts")) {
+        let _ = Command::new("netsh")
+            .args(["interface", "tcp", "set", "global", "timestamps=enabled"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
     let err_log_path = std::env::temp_dir().join("zapret_winws_err.log");
     let retry_delays = [500u64, 800, 1200, 0];
     for (attempt, delay_ms) in retry_delays.iter().enumerate() {
