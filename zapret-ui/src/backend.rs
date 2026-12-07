@@ -962,7 +962,8 @@ pub fn start_zapret(zapret_dir: &Path, strategy_name: &str) -> Result<(Child, St
     }
 
     let err_log_path = std::env::temp_dir().join("zapret_winws_err.log");
-    for attempt in 0..2 {
+    let retry_delays = [500u64, 800, 1200, 0];
+    for (attempt, delay_ms) in retry_delays.iter().enumerate() {
         let (stdout_cfg, stderr_cfg) = match fs::File::create(&err_log_path) {
             Ok(f) => {
                 let f2 = f.try_clone().map(Stdio::from).unwrap_or_else(|_| Stdio::null());
@@ -986,8 +987,12 @@ pub fn start_zapret(zapret_dir: &Path, strategy_name: &str) -> Result<(Child, St
                 .unwrap_or_default()
                 .trim()
                 .to_string();
-            if attempt == 0 && details.to_ascii_lowercase().contains("cannot be deleted") {
-                std::thread::sleep(Duration::from_millis(600));
+            let low = details.to_ascii_lowercase();
+            let is_driver_busy = low.contains("cannot be deleted")
+                || low.contains("error opening filter")
+                || low.contains("access is denied");
+            if *delay_ms > 0 && (is_driver_busy || (attempt == 0 && details.is_empty())) {
+                std::thread::sleep(Duration::from_millis(*delay_ms));
                 continue;
             }
             if details.is_empty() {
