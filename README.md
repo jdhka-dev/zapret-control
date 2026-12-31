@@ -1,33 +1,56 @@
 # Zapret Control
 
-Лёгкий и современный GUI-менеджер на **Rust (`eframe/egui` + `tray-icon`)** для управления [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) на Windows.
+![Windows x64](https://img.shields.io/badge/Windows-x64-2563eb)
+![Rust](https://img.shields.io/badge/Rust-egui-e97436)
+[![MIT](https://img.shields.io/badge/License-MIT-059669)](LICENSE)
 
-## Возможности
-- **Мгновенное включение / выключение** `winws.exe` с главной вкладки и из системного трея.
-- **Выбор стратегии** прямо на главной вкладке или в таблице всех `general*.bat`.
-- **⚡ Скан самых быстрых путей**: автоматический перебор всех `general*.bat`, замер пинга до Discord и YouTube и автоприменение самой быстрой рабочей стратегии.
-- **📡 Быстрая проверка серверов**: детальный пинг до Discord, Discord Gateway/CDN, YouTube и Cloudflare.
-- **Game Filter** (`disabled` / `all` / `tcp` / `udp`) и **IPSet** (`loaded` / `none` / `any` + обновление списка с GitHub).
-- **Автообновление из GitHub Releases**: программа сама проверяет выход новых версий `zapret-control` на GitHub и позволяет обновиться и перезапуститься в один клик прямо из интерфейса (с проверкой SHA-256).
-- **Системный трей** (индикатор статуса, быстрый вкл/выкл, скан, сворачивание при закрытии) и **автозапуск с Windows** (через Планировщик задач с повышенными правами).
+Графический менеджер для [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) на Windows. Управляйте движком с главного экрана или из системного трея, сравнивайте стратегии и проверяйте соединение с Discord и YouTube.
 
-## Установка и запуск
-1. Скачайте **`ZapretControl-Setup.exe`** из [последнего релиза](https://github.com/jdhka-dev/zapret-control/releases/latest) и установите программу (ярлыки, меню «Пуск», удаление через «Программы и компоненты»). При первом запуске программа сама скачает [zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube/releases).
-   > **Примечание о Windows SmartScreen:** у программы нет платной коммерческой цифровой подписи (Code Signing), поэтому при первом запуске файла, скачанного из браузера, Windows может показать экран SmartScreen. Нажмите **«Подробнее» → «Выполнить в любом случае»** или перед запуском откройте **Свойства файла → Разблокировать**.
+**[Скачать установщик](https://github.com/jdhka-dev/zapret-control/releases/latest/download/ZapretControl-Setup.exe)** · [Все версии](https://github.com/jdhka-dev/zapret-control/releases) · [Что изменилось](RELEASE.md)
 
-## Структура проекта
-- `zapret-ui/` — основное приложение на Rust (`eframe/egui` + `tray-icon`) и ассеты иконки (`assets/zapret.ico`, `assets/zapret.png`)
-- `zapret-installer/` — автономный графический установщик и деинсталлятор для Windows (`ZapretControl-Setup.exe`)
-- `legacy-python/` — ранний прототип на Python (`PyQt5`)
+## Установка
 
-## Сборка из исходников (Rust)
+1. Скачайте `ZapretControl-Setup.exe` и `SHA256SUMS.txt` из одного релиза. Установщик не подписан. Сравните результат команды PowerShell с суммой для установщика.
+   ```powershell
+   Get-FileHash .\ZapretControl-Setup.exe -Algorithm SHA256
+   ```
+2. Запустите установщик, если доверяете источнику. Для работы программы нужны права администратора.
+3. При первом запуске дождитесь загрузки движка с GitHub, если он ещё не установлен. Выберите стратегию и проверьте соединение. Подробности фоновых запросов приведены в [SECURITY.md](SECURITY.md).
+
+## Компактное окно и оформление
+
+Нажмите **Компактный режим** внизу боковой панели. Чтобы вернуть обычный размер, нажмите **Полное окно**.
+
+![Компактный режим](docs/compact.png)
+
+В разделе **Настройки → Оформление и уведомления** выберите цвет акцента. Кнопка **Проверить** отправляет пробное уведомление Windows. Если системные уведомления выключены, сообщения по-прежнему появляются внутри программы. Цвет, уведомления и режим окна сохраняются в локальном файле настроек.
+
+## Интерфейс
+
+![Переход между экранами](docs/demo.gif)
+
+Демонстрационные данные без подключения к сети. [Главная](docs/dashboard.png) · [Стратегии](docs/strategies.png) · [Настройки](docs/settings.png)
+
+| Вкладка | Возможности |
+| --- | --- |
+| Главная | Запуск и остановка, выбор стратегии, проверка доступности серверов |
+| Стратегии | Перебор general*.bat и сравнение результатов |
+| Настройки | Автозапуск, Game Filter, IPSet, пользовательские домены и watchdog |
+| Журнал | Просмотр и копирование сообщений |
+
+## Сборка для Windows x64
+
+Установите стабильный Rust MSVC и Visual Studio Build Tools с компонентами C++ и Windows SDK. Запустите команды из корня проекта. Установщик встраивает готовый файл приложения, поэтому порядок сборки важен.
+
 ```powershell
-cd zapret-ui
-cargo build --release
-cd ..\zapret-installer
-cargo build --release
+cargo test --locked --release --manifest-path zapret-ui/Cargo.toml
+cargo build --locked --release --manifest-path zapret-ui/Cargo.toml
+cargo test --locked --release --manifest-path zapret-installer/Cargo.toml
+cargo build --locked --release --manifest-path zapret-installer/Cargo.toml
 ```
-Готовые бинарники появятся в `zapret-ui\target\release\zapret-control.exe` и `zapret-installer\target\release\zapret-control-setup.exe`.
 
-## Лицензия
-Проект распространяется под лицензией [MIT](LICENSE). Сторонние компоненты указаны в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Политика безопасности — в [SECURITY.md](SECURITY.md).
+Результат сборки находится в `zapret-ui/target/release/zapret-control.exe` и `zapret-installer/target/release/zapret-control-setup.exe`.
+
+В `zapret-ui/src` каждый экран вынесен в отдельный модуль. Фоновые задачи находятся в `background.rs`, сетевые проверки в `backend/checks.rs`, загрузка и обновления в `backend/updates.rs`. Ранний прототип на Python хранится в `legacy-python`.
+
+[Лицензия MIT](LICENSE) · [Сторонние компоненты](THIRD_PARTY_NOTICES.md)

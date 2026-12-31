@@ -1,0 +1,35 @@
+name: Windows release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check versions
+        shell: pwsh
+        run: |
+          foreach ($dir in 'zapret-ui','zapret-installer') {
+            $meta = cargo metadata --manifest-path "$dir/Cargo.toml" --locked --format-version 1 --no-deps | ConvertFrom-Json
+            if ("v$($meta.packages[0].version)" -ne $env:GITHUB_REF_NAME) { throw "Version mismatch in $dir" }
+          }
+      - run: cargo test --locked --release --manifest-path zapret-ui/Cargo.toml
+      - run: cargo build --locked --release --manifest-path zapret-ui/Cargo.toml
+      - run: cargo test --locked --release --target-dir zapret-ui/target --manifest-path zapret-installer/Cargo.toml
+      - run: cargo build --locked --release --target-dir zapret-ui/target --manifest-path zapret-installer/Cargo.toml
+      - name: Publish binaries and checksums
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Copy-Item zapret-ui/target/release/zapret-control.exe .
+          Copy-Item zapret-ui/target/release/zapret-control-setup.exe ZapretControl-Setup.exe
+          $archive = "zapret-control-$env:GITHUB_REF_NAME-windows-x64.zip"
+          Compress-Archive -Path zapret-control.exe,README.md,LICENSE,SECURITY.md,THIRD_PARTY_NOTICES.md -DestinationPath $archive
+          Get-FileHash zapret-control.exe,ZapretControl-Setup.exe,$archive -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content SHA256SUMS.txt -Encoding ascii
+          gh release create $env:GITHUB_REF_NAME --verify-tag --title "Zapret Control $env:GITHUB_REF_NAME" --notes-file RELEASE.md zapret-control.exe ZapretControl-Setup.exe $archive SHA256SUMS.txt

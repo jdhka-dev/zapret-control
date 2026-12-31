@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, Id, Pos2, RichText, Rounding, Stroke, Vec2};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-const APP_VERSION: &str = "1.1.3";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const UNINSTALL_REG_KEY: &str =
     r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\ZapretControl";
 const UNINSTALL_REG_KEY_WOW: &str =
@@ -379,6 +379,10 @@ fn perform_uninstall(
     }
 
     report(0.75, "Удаление записи из реестра Windows...");
+    let _ = Command::new("reg")
+        .args(["delete", r"HKCU\Software\Classes\AppUserModelId\jdhka.ZapretControl", "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
     for key in [UNINSTALL_REG_KEY, UNINSTALL_REG_KEY_WOW] {
         let _ = Command::new("reg")
             .args(["delete", key, "/f"])
@@ -389,6 +393,12 @@ fn perform_uninstall(
     }
 
     report(0.90, "Удаление файлов программы...");
+    remove_install_files(install_dir, remove_data)?;
+    report(1.0, "Zapret Control полностью удалён.");
+    Ok(install_dir.to_path_buf())
+}
+
+fn remove_install_files(install_dir: &Path, remove_data: bool) -> Result<(), String> {
     for fname in [
         "zapret-control.exe",
         "zapret-control.exe.old",
@@ -427,8 +437,7 @@ fn perform_uninstall(
         );
     }
 
-    report(1.0, "Zapret Control полностью удалён.");
-    Ok(install_dir.to_path_buf())
+    Ok(())
 }
 
 struct InstallerApp {
@@ -517,7 +526,8 @@ impl InstallerApp {
     fn new(cc: &eframe::CreationContext<'_>, is_uninstall: bool) -> Self {
         configure_fonts(&cc.egui_ctx);
         let logo_tex = load_logo_texture(&cc.egui_ctx);
-        let mut style = (*cc.egui_ctx.style()).clone();
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        let mut style = (*cc.egui_ctx.style_of(egui::Theme::Dark)).clone();
         style.spacing.item_spacing = Vec2::new(10.0, 10.0);
         style.spacing.button_padding = Vec2::new(12.0, 7.0);
         let mut visuals = egui::Visuals::dark();
@@ -532,7 +542,7 @@ impl InstallerApp {
         visuals.widgets.hovered.rounding = Rounding::same(9.0);
         visuals.selection.bg_fill = Color32::from_rgb(99, 102, 241);
         style.visuals = visuals;
-        cc.egui_ctx.set_style(style);
+        cc.egui_ctx.set_style_of(egui::Theme::Dark, style);
 
         let dir = if is_uninstall {
             find_installed_dir()
@@ -1007,9 +1017,20 @@ mod tests {
     }
 
     #[test]
-    fn test_perform_uninstall_removes_all_files_and_zapret_dir() {
-        let dir = std::env::temp_dir().join("zapret_control_test_uninstall_dir");
-        let _ = fs::remove_dir_all(&dir);
+    fn test_remove_install_files() {
+        check_cleanup(true);
+    }
+
+    #[test]
+    fn test_keep_user_data() {
+        check_cleanup(false);
+    }
+
+    fn check_cleanup(remove_data: bool) {
+        let dir = std::env::temp_dir().join(format!(
+            "zapret_cleanup_{}_{remove_data}", std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
         fs::create_dir_all(dir.join("zapret").join("bin")).unwrap();
         fs::write(dir.join("zapret-control.exe"), b"dummy").unwrap();
         fs::write(dir.join("zapret.ico"), b"dummy").unwrap();
@@ -1018,8 +1039,15 @@ mod tests {
         fs::write(dir.join("zapret_gui_config.json"), b"{}").unwrap();
         fs::write(dir.join("zapret").join("bin").join("winws2.exe"), b"dummy").unwrap();
 
-        let res = perform_uninstall(&dir, true, &|_, _| {});
-        assert!(res.is_ok(), "perform_uninstall failed: {:?}", res);
-        assert!(!dir.exists(), "install_dir should be completely removed");
+        remove_install_files(&dir, remove_data).unwrap();
+        assert!(!dir.join("zapret-control.exe").exists());
+        assert!(!dir.join("uninstall.exe").exists());
+        if remove_data {
+            assert!(!dir.exists());
+        } else {
+            assert!(dir.join("zapret_gui_config.json").is_file());
+            assert!(dir.join("zapret/bin/winws2.exe").is_file());
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

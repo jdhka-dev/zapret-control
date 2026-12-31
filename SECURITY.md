@@ -1,13 +1,22 @@
-# Security Policy
+# Безопасность Zapret Control
 
-## Privileges & Driver Notice
-`zapret-control` embeds a Windows UAC manifest (`RequireAdministrator`) solely because `winws.exe` and the `WinDivert64.sys` kernel driver require Administrator privileges to filter and modify network packets.
+## Права и данные
 
-- The application does **not** collect, store, or transmit any telemetry, credentials, or browsing history.
-- Network requests are made only when you explicitly run:
-  - **Fastest Path Scan** or **Quick Server Check** (HTTPS checks to Discord / YouTube / Cloudflare endpoints)
-  - **Update IPSet** (downloads `ipset-service.txt` from `Flowseal/zapret-discord-youtube` on GitHub)
-- Always download `zapret-discord-youtube` binaries only from the official [Flowseal releases](https://github.com/Flowseal/zapret-discord-youtube/releases).
+Релизная версия запрашивает права администратора для работы с winws и драйвером WinDivert. Установщик записывает файлы программы и сведения об удалении в реестр. Автозапуск использует Планировщик задач Windows. Выбирайте только доверенные папки движка и стратегии.
 
-## Reporting a Vulnerability
-If you discover a security issue in `zapret-control`, please open a **Private Vulnerability Report** (Security Advisories) on GitHub rather than disclosing it publicly.
+Настройки хранятся локально в `zapret_gui_config.json`. Перед публикацией журнала проверьте пути к файлам, имена пользователей и домены.
+
+При первом системном уведомлении программа регистрирует имя Zapret Control в `HKCU\Software\Classes\AppUserModelId\jdhka.ZapretControl`. Уведомления могут отображаться на экране блокировки согласно параметрам Windows. Их можно отключить в настройках приложения.
+
+## Сетевые запросы
+
+- При запуске и затем примерно через 10 секунд после завершения предыдущей проверки приложение обращается к GitHub Releases за версией Zapret Control. Установку обновления запускает пользователь.
+- Если папка движка не найдена или требуется переход на winws2, приложение автоматически скачивает архив [Flowseal](https://github.com/Flowseal/zapret-discord-youtube/releases).
+- При включённом watchdog и работающем движке приложение периодически проверяет доступность серверов с интервалом от 30 секунд.
+- Сканирование и быстрая проверка обращаются к Discord, YouTube, Cloudflare или к адресам из настроенных списков. При проверке пользовательского домена запрос отправляется на этот домен. Обновление IPSet загружает список с raw.githubusercontent.com.
+
+Серверы видят IP-адрес клиента. При наличии контрольной суммы SHA-256 в метаданных GitHub приложение сверяет её с загруженным файлом. Установщик не имеет цифровой подписи. Для ручной проверки файлов релиза используйте опубликованный SHA256SUMS.txt.
+
+## Сообщить о проблеме
+
+Если в разделе Security доступна кнопка Report a vulnerability, отправьте закрытый отчёт. Не публикуйте личные данные и конфиденциальные журналы в Issues.
